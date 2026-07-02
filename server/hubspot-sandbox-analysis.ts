@@ -134,15 +134,16 @@ export interface FetchAllResult {
 }
 
 /**
- * Page every contact in the HubSpot account. Hard-cap at 200 pages × 100 =
- * 20,000 contacts to stay polite under HubSpot's daily limits and avoid
- * unbounded memory if the portal grows.
+ * Page every contact in the HubSpot account. The loop terminates naturally
+ * once HubSpot's paging cursor is exhausted; `maxPages` is only a very high
+ * safety ceiling (5,000 pages × 100 = 500,000 contacts) to guard against an
+ * unbounded loop / runaway memory if the portal is enormous.
  */
 export async function fetchAllHubSpotContacts(): Promise<FetchAllResult> {
   const token = getHubSpotToken();
   const out: HubSpotContact[] = [];
   const limit = 100;
-  const maxPages = 200;
+  const maxPages = 5000;
   let after: string | undefined = undefined;
   let wasTruncated = false;
   for (let page = 0; page < maxPages; page++) {
