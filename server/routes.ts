@@ -20,7 +20,7 @@ export async function registerRoutes(app: Express): Promise<void> {
   const HUBSPOT_QUALITY_TTL_MS = 30 * 60 * 1000;
 
   // ── HubSpot Sandbox contact data-quality ──────────────────────────
-  // Reads from the SANDBOX HubSpot instance via HUBSPOT_SANDBOX_API_KEY. Has
+  // Reads from the SANDBOX HubSpot instance via HUBSPOT_API_KEY. Has
   // its own independent cache.
   let hubspotSandboxCache: { payload: SandboxContactQualityReport; expiresAt: number } | null = null;
   let hubspotSandboxInFlight: Promise<SandboxContactQualityReport> | null = null;
