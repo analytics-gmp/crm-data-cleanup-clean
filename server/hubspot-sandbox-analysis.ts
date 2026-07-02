@@ -1,7 +1,7 @@
 // HubSpot SANDBOX contact data-quality analysis.
 //
 // Mirrors hubspot-analysis.ts but points at a SECOND, isolated HubSpot
-// instance via its own API key (HUBSPOT_SANDBOX_API_KEY) and its own portal
+// instance via its own API key (HUBSPOT_API_KEY) and its own portal
 // id (HUBSPOT_SANDBOX_PORTAL_ID, used only to build "Open in HubSpot" links).
 // Kept as a true duplicate (rather than a refactor of the original) so the
 // existing HubSpot Contact Quality page stays bit-for-bit identical.
@@ -20,8 +20,8 @@ const HUBSPOT_API_BASE = "https://api.hubapi.com";
 const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_SANDBOX_PORTAL_ID || "";
 
 function getHubSpotToken(): string {
-  const key = process.env.HUBSPOT_SANDBOX_API_KEY;
-  if (!key) throw new Error("HUBSPOT_SANDBOX_API_KEY is not configured");
+  const key = process.env.HUBSPOT_API_KEY;
+  if (!key) throw new Error("HUBSPOT_API_KEY is not configured");
   return key;
 }
 
