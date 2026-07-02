@@ -35,7 +35,7 @@ All audit work is read-only; nothing changes in HubSpot until you apply a fix.
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | PostgreSQL connection string (for the change log). |
-| `HUBSPOT_SANDBOX_API_KEY` | Yes | Private-app token for the HubSpot portal to audit. |
+| `HUBSPOT_API_KEY` | Yes | Private-app token for the HubSpot portal to audit. |
 | `HUBSPOT_SANDBOX_PORTAL_ID` | No | Portal ID, used only to build "Open in HubSpot" deep links. |
 | `PORT` | No | Port to serve on (defaults to 5000). |
 
@@ -51,7 +51,7 @@ All audit work is read-only; nothing changes in HubSpot until you apply a fix.
 2. **Add a database** — Provision a PostgreSQL database (Replit's built-in
    PostgreSQL works). This sets `DATABASE_URL` for you.
 3. **Set the secrets** — In the repl's Secrets pane, add:
-   - `HUBSPOT_SANDBOX_API_KEY` (required) — private-app token for the HubSpot
+   - `HUBSPOT_API_KEY` (required) — private-app token for the HubSpot
      portal you want to clean up.
    - `HUBSPOT_SANDBOX_PORTAL_ID` (optional) — portal ID, used only for
      "Open in HubSpot" deep links.
