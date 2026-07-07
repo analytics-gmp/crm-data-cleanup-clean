@@ -1817,6 +1817,20 @@ export default function HubSpotSandbox() {
     return rows.filter(r => (r.brands ?? []).includes(brandFilter));
   }, [bulkDebounced, bulkSearchData, bulkSuggestData, brandFilter]);
 
+  const isBulkSearchMode = bulkDebounced.length >= 2;
+
+  // Suggestion mode keeps the server's reason-based grouping (placeholder/test
+  // data, no name, no email, …) so the user can review each junk category with
+  // its own explanation and select-all. Search mode stays a single flat list.
+  // Brand filter narrows each group's contacts and drops now-empty groups.
+  const bulkSuggestionGroups = useMemo(() => {
+    const groups = bulkSuggestData?.groups ?? [];
+    if (brandFilter === "all") return groups;
+    return groups
+      .map(g => ({ ...g, contacts: g.contacts.filter(c => (c.brands ?? []).includes(brandFilter)) }))
+      .filter(g => g.contacts.length > 0);
+  }, [bulkSuggestData, brandFilter]);
+
   // Guard against deleting contacts the user can no longer see: whenever the
   // visible set changes (search text, brand filter, suggestion refetch) prune
   // any selection that isn't currently listed. This keeps `bulkSelected` in
@@ -2567,18 +2581,67 @@ export default function HubSpotSandbox() {
                     Delete {bulkSelected.size} contact{bulkSelected.size === 1 ? "" : "s"}
                   </Button>
                 </div>
-                {bulkRows.map(row => (
-                  <BulkContactRowItem
-                    key={row.id}
-                    row={row}
-                    checked={bulkSelected.has(row.id)}
-                    onToggle={() => setBulkSelected(prev => {
-                      const next = new Set(prev);
-                      if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
-                      return next;
-                    })}
-                  />
-                ))}
+                {isBulkSearchMode ? (
+                  bulkRows.map(row => (
+                    <BulkContactRowItem
+                      key={row.id}
+                      row={row}
+                      checked={bulkSelected.has(row.id)}
+                      onToggle={() => setBulkSelected(prev => {
+                        const next = new Set(prev);
+                        if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
+                        return next;
+                      })}
+                    />
+                  ))
+                ) : (
+                  bulkSuggestionGroups.map(group => {
+                    const allInGroup = group.contacts.length > 0 &&
+                      group.contacts.every(c => bulkSelected.has(c.id));
+                    return (
+                      <div key={group.id} className="space-y-2" data-testid={`group-bulk-${group.id}`}>
+                        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2">
+                          <div className="flex items-start gap-2">
+                            <Checkbox
+                              className="mt-0.5"
+                              checked={allInGroup}
+                              onCheckedChange={(checked) => {
+                                setBulkSelected(prev => {
+                                  const next = new Set(prev);
+                                  if (checked) group.contacts.forEach(c => next.add(c.id));
+                                  else group.contacts.forEach(c => next.delete(c.id));
+                                  return next;
+                                });
+                              }}
+                              data-testid={`checkbox-bulk-group-${group.id}`}
+                            />
+                            <div>
+                              <p className="text-sm font-medium" data-testid={`text-bulk-group-label-${group.id}`}>
+                                {group.label}
+                              </p>
+                              <p className="text-xs text-muted-foreground">{group.description}</p>
+                            </div>
+                          </div>
+                          <span className="text-xs text-muted-foreground whitespace-nowrap" data-testid={`text-bulk-group-count-${group.id}`}>
+                            {group.contacts.length} contact{group.contacts.length === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        {group.contacts.map(row => (
+                          <BulkContactRowItem
+                            key={`${group.id}-${row.id}`}
+                            row={row}
+                            checked={bulkSelected.has(row.id)}
+                            onToggle={() => setBulkSelected(prev => {
+                              const next = new Set(prev);
+                              if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
+                              return next;
+                            })}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })
+                )}
               </div>
             )}
           </TabsContent>

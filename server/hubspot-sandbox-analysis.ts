@@ -124,8 +124,23 @@ function resolveAccountManagerName(val: string | null, ref: ReferenceData): stri
   if (!val) return null;
   return ref.accountManagers[val] ?? val;
 }
+/** HubSpot's root/default business unit is always id "0". It has no option
+ *  label, so give it a readable name. */
+const DEFAULT_BUSINESS_UNIT_ID = "0";
+const DEFAULT_BUSINESS_UNIT_NAME = "Primary";
+/** Resolve a single business-unit (brand) id to a display name. Prefers the
+ *  property's option label (populated in real portals), then the well-known
+ *  default for id "0", falling back to the raw id when HubSpot exposes no
+ *  name for it. Used for both per-contact brands and the filter's brand list
+ *  so the two always agree. */
+function resolveBrandName(id: string, ref: ReferenceData): string {
+  const label = ref.brands[id];
+  if (label && label !== id) return label;
+  if (id === DEFAULT_BUSINESS_UNIT_ID) return DEFAULT_BUSINESS_UNIT_NAME;
+  return id;
+}
 function resolveBrandNames(ids: string[], ref: ReferenceData): string[] {
-  return ids.map(id => ref.brands[id] ?? id);
+  return ids.map(id => resolveBrandName(id, ref));
 }
 
 export interface HubSpotContact {
@@ -1243,7 +1258,7 @@ export function analyzeContacts(
   const brandNameById = new Map<string, string>();
   for (const c of contacts) {
     for (const bid of c.businessUnitIds) {
-      if (!brandNameById.has(bid)) brandNameById.set(bid, refData.brands[bid] ?? bid);
+      if (!brandNameById.has(bid)) brandNameById.set(bid, resolveBrandName(bid, refData));
     }
   }
   const availableBrands = Array.from(brandNameById, ([id, name]) => ({ id, name }))
