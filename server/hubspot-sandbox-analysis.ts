@@ -124,20 +124,24 @@ function resolveAccountManagerName(val: string | null, ref: ReferenceData): stri
   if (!val) return null;
   return ref.accountManagers[val] ?? val;
 }
-/** HubSpot's root/default business unit is always id "0". It has no option
- *  label, so give it a readable name. */
-const DEFAULT_BUSINESS_UNIT_ID = "0";
-const DEFAULT_BUSINESS_UNIT_NAME = "Primary";
+/** This portal's business-unit (brand) names, keyed by HubSpot business-unit
+ *  id. HubSpot doesn't expose these for this sandbox: the Business Units API
+ *  isn't provisioned and the "Brands" property returns no option labels, so we
+ *  map the known ids by hand. Real portals populate the property's option
+ *  labels, which take priority over this fallback (see resolveBrandName). */
+const BRAND_NAME_FALLBACKS: Record<string, string> = {
+  "0": "Gold Medal Pools",
+  "1994367": "Klapprodt Pools",
+};
 /** Resolve a single business-unit (brand) id to a display name. Prefers the
- *  property's option label (populated in real portals), then the well-known
- *  default for id "0", falling back to the raw id when HubSpot exposes no
- *  name for it. Used for both per-contact brands and the filter's brand list
- *  so the two always agree. */
+ *  property's option label (populated in real portals), then this portal's
+ *  known-id fallback map, finally the raw id when HubSpot exposes no name for
+ *  it. Used for both per-contact brands and the filter's brand list so the two
+ *  always agree. */
 function resolveBrandName(id: string, ref: ReferenceData): string {
   const label = ref.brands[id];
   if (label && label !== id) return label;
-  if (id === DEFAULT_BUSINESS_UNIT_ID) return DEFAULT_BUSINESS_UNIT_NAME;
-  return id;
+  return BRAND_NAME_FALLBACKS[id] ?? id;
 }
 function resolveBrandNames(ids: string[], ref: ReferenceData): string[] {
   return ids.map(id => resolveBrandName(id, ref));
