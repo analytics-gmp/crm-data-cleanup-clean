@@ -648,7 +648,7 @@ function DuplicateGroupCard({ g, ctx }: { g: DuplicateGroup; ctx: ApplyContext }
           <Wand2 className="w-3 h-3 mt-0.5 shrink-0 text-primary" />
           <span>{g.fix.description}</span>
         </div>
-        <div className="rounded-md border border-border/50 p-2">
+        <div className="rounded-md border border-border/50 p-2 overflow-x-auto">
           {g.sample.map(s => (
             <div key={s.id} className="relative">
               {primaryId === s.id && (
@@ -910,6 +910,10 @@ function MergeCustomizeDialog({
 
   const numContacts = previewQuery.data?.contacts.length ?? ids.length;
   const gridCols = `200px repeat(${numContacts}, minmax(160px, 1fr))`;
+  // Minimum width so the field/contact matrix keeps readable column widths and
+  // scrolls horizontally (rather than crushing columns) when there are many
+  // contacts on a narrow screen.
+  const gridMinWidth = 200 + numContacts * 180;
   const includedCount = includedIds.size;
   const canApply =
     !!previewQuery.data &&
@@ -978,7 +982,8 @@ function MergeCustomizeDialog({
             </div>
 
             <ScrollArea className="flex-1 -mx-2 max-h-[55vh]">
-              <div className="px-2">
+              <div className="px-2 overflow-x-auto">
+               <div style={{ minWidth: gridMinWidth }}>
                 <div
                   className="grid gap-2 text-xs font-medium text-muted-foreground py-2 sticky top-0 bg-background z-10 border-b"
                   style={{ gridTemplateColumns: gridCols }}
@@ -1172,6 +1177,7 @@ function MergeCustomizeDialog({
                     );
                   })
                 )}
+               </div>
               </div>
             </ScrollArea>
           </>
@@ -1223,7 +1229,7 @@ function IssueBucketCard({ b, ctx }: { b: IssueBucket; ctx: ApplyContext }) {
         </div>
       </AccordionTrigger>
       <AccordionContent>
-        <div className="rounded-md border border-border/50 p-2 mt-2">
+        <div className="rounded-md border border-border/50 p-2 mt-2 overflow-x-auto">
           {b.samples.length === 0 ? (
             <p className="text-xs text-muted-foreground p-2">No samples available.</p>
           ) : (
@@ -1810,6 +1816,23 @@ export default function HubSpotSandbox() {
     if (brandFilter === "all") return rows;
     return rows.filter(r => (r.brands ?? []).includes(brandFilter));
   }, [bulkDebounced, bulkSearchData, bulkSuggestData, brandFilter]);
+
+  // Guard against deleting contacts the user can no longer see: whenever the
+  // visible set changes (search text, brand filter, suggestion refetch) prune
+  // any selection that isn't currently listed. This keeps `bulkSelected` in
+  // sync with what's on screen so a mass-delete can never remove hidden rows.
+  useEffect(() => {
+    const visible = new Set(bulkRows.map(r => r.id));
+    setBulkSelected(prev => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of Array.from(prev)) {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [bulkRows]);
 
   const bulkDeleteMutation = useMutation({
     mutationFn: async (contactIds: string[]) => {
@@ -2703,7 +2726,10 @@ export default function HubSpotSandbox() {
             <AlertDialogCancel data-testid="button-bulk-cancel">Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => bulkDeleteMutation.mutate(Array.from(bulkSelected))}
+              onClick={() => {
+                const visible = new Set(bulkRows.map(r => r.id));
+                bulkDeleteMutation.mutate(Array.from(bulkSelected).filter(id => visible.has(id)));
+              }}
               data-testid="button-bulk-confirm"
             >
               Delete {bulkSelected.size}
