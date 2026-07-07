@@ -2,6 +2,7 @@ import type { Express } from "express";
 import { storage } from "./storage";
 import {
   fetchAllHubSpotContacts as fetchAllSandboxContacts,
+  fetchReferenceData as fetchSandboxReferenceData,
   analyzeContacts as analyzeSandboxContacts,
   collectActionsFromReport as collectSandboxActions,
   applyFix as applySandboxFix,
@@ -11,9 +12,15 @@ import {
   undoUpdateFix as undoSandboxUpdateFix,
   undoMergeFix as undoSandboxMergeFix,
   deriveIssueTypeFromActionId as deriveSandboxIssueType,
+  searchContactsByPhrase as searchSandboxContacts,
+  suggestBulkDeleteGroups as suggestSandboxBulkDelete,
+  archiveContactsBatch as archiveSandboxContacts,
+  toBulkRow as toSandboxBulkRow,
   type ContactQualityReport as SandboxContactQualityReport,
   type ApplyFixResult as SandboxApplyFixResult,
   type ProposedFix as SandboxProposedFix,
+  type ReferenceData as SandboxReferenceData,
+  type HubSpotContact as SandboxHubSpotContact,
 } from "./hubspot-sandbox-analysis";
 
 export async function registerRoutes(app: Express): Promise<void> {
@@ -21,9 +28,104 @@ export async function registerRoutes(app: Express): Promise<void> {
 
   // ── HubSpot Sandbox contact data-quality ──────────────────────────
   // Reads from the SANDBOX HubSpot instance via HUBSPOT_API_KEY. Has
-  // its own independent cache.
-  let hubspotSandboxCache: { payload: SandboxContactQualityReport; expiresAt: number } | null = null;
-  let hubspotSandboxInFlight: Promise<SandboxContactQualityReport> | null = null;
+  // its own independent cache. We cache the raw contacts + reference data
+  // alongside the report so search / bulk-delete / suggestions can reuse
+  // the same pull without re-fetching from HubSpot.
+  interface SandboxCacheEntry {
+    payload: SandboxContactQualityReport;
+    contacts: SandboxHubSpotContact[];
+    refData: SandboxReferenceData;
+    expiresAt: number;
+  }
+  let hubspotSandboxCache: SandboxCacheEntry | null = null;
+  let hubspotSandboxInFlight: Promise<SandboxCacheEntry> | null = null;
+
+  // Pull everything from HubSpot (contacts + reference data) and build the
+  // report. Shared by the cold-cache path in several routes.
+  async function buildSandboxCacheEntry(): Promise<SandboxCacheEntry> {
+    console.log("[HubSpot Sandbox] Cold cache — pulling reference data + all contacts...");
+    const [refData, fetched] = await Promise.all([
+      fetchSandboxReferenceData(),
+      fetchAllSandboxContacts(),
+    ]);
+    console.log(`[HubSpot Sandbox] Pulled ${fetched.contacts.length} contacts (truncated=${fetched.wasTruncated}), analyzing...`);
+    const report = analyzeSandboxContacts(fetched.contacts, {
+      wasTruncated: fetched.wasTruncated,
+      maxContactsConsidered: fetched.maxContactsConsidered,
+    }, refData);
+    return {
+      payload: report,
+      contacts: fetched.contacts,
+      refData,
+      expiresAt: Date.now() + HUBSPOT_QUALITY_TTL_MS,
+    };
+  }
+
+  // Return a live cache entry (rebuilding if cold/expired), de-duping
+  // concurrent cold builds via the in-flight promise.
+  async function getSandboxCacheEntry(refresh = false): Promise<SandboxCacheEntry> {
+    const now = Date.now();
+    if (!refresh && hubspotSandboxCache && hubspotSandboxCache.expiresAt > now) {
+      return hubspotSandboxCache;
+    }
+    if (!hubspotSandboxInFlight) {
+      hubspotSandboxInFlight = (async () => {
+        try {
+          const entry = await buildSandboxCacheEntry();
+          hubspotSandboxCache = entry;
+          return entry;
+        } finally {
+          hubspotSandboxInFlight = null;
+        }
+      })();
+    }
+    return await hubspotSandboxInFlight;
+  }
+
+  // Remove ignored issues from a freshly-built report so the audit view never
+  // shows them. Filtering is done on a shallow clone so the cached report keeps
+  // the full set (ignoring is reversible).
+  function applySandboxIgnoreFilter(
+    report: SandboxContactQualityReport,
+    ignored: Set<string>,
+  ): SandboxContactQualityReport {
+    if (ignored.size === 0) return report;
+    const keepGroup = (g: { actionId: string }) => !ignored.has(g.actionId);
+    const filterSamples = <T extends { actionId?: string }>(samples: T[]) =>
+      samples.filter(s => !s.actionId || !ignored.has(s.actionId));
+
+    const duplicates = {
+      ...report.duplicates,
+      byEmail: report.duplicates.byEmail.filter(keepGroup),
+      byPhone: report.duplicates.byPhone.filter(keepGroup),
+      byName: report.duplicates.byName.filter(keepGroup),
+      bySimilarEmail: report.duplicates.bySimilarEmail.filter(keepGroup),
+    };
+    const formatting = report.formatting.map(b => ({ ...b, samples: filterSamples(b.samples), count: filterSamples(b.samples).length }))
+      .filter(b => b.count > 0);
+    const enrichment = report.enrichment.map(b => ({ ...b, samples: filterSamples(b.samples), count: filterSamples(b.samples).length }))
+      .filter(b => b.count > 0);
+
+    const contactIssues: Record<string, typeof report.contactIssues[string]> = {};
+    for (const [cid, refs] of Object.entries(report.contactIssues)) {
+      const kept = refs.filter(r => !ignored.has(r.actionId));
+      if (kept.length > 1) contactIssues[cid] = kept;
+    }
+
+    return {
+      ...report,
+      duplicates,
+      formatting,
+      enrichment,
+      contactIssues,
+      summary: {
+        ...report.summary,
+        duplicateGroups: duplicates.byEmail.length + duplicates.byPhone.length + duplicates.byName.length + duplicates.bySimilarEmail.length,
+        formattingIssues: formatting.reduce((n, b) => n + b.count, 0),
+        enrichmentOpportunities: enrichment.reduce((n, b) => n + b.count, 0),
+      },
+    };
+  }
   // Per-action lock: prevents two overlapping HTTP requests from applying the
   // same fix concurrently. Reads/writes here are safe because Node is single-
   // threaded and the check-and-add happens synchronously before any await.
@@ -98,30 +200,12 @@ export async function registerRoutes(app: Express): Promise<void> {
   app.get("/api/hubspot/sandbox-contacts-quality", async (req, res) => {
     try {
       const refresh = req.query.refresh === "1" || req.query.refresh === "true";
-      const now = Date.now();
-      if (!refresh && hubspotSandboxCache && hubspotSandboxCache.expiresAt > now) {
-        return res.json({ ...hubspotSandboxCache.payload, fromCache: true });
-      }
-      if (!hubspotSandboxInFlight) {
-        hubspotSandboxInFlight = (async () => {
-          try {
-            console.log("[HubSpot Sandbox] Cold cache — pulling all contacts...");
-            const fetched = await fetchAllSandboxContacts();
-            console.log(`[HubSpot Sandbox] Pulled ${fetched.contacts.length} contacts (truncated=${fetched.wasTruncated}), analyzing...`);
-            const report = analyzeSandboxContacts(fetched.contacts, {
-              wasTruncated: fetched.wasTruncated,
-              maxContactsConsidered: fetched.maxContactsConsidered,
-            });
-            hubspotSandboxCache = { payload: report, expiresAt: Date.now() + HUBSPOT_QUALITY_TTL_MS };
-            console.log(`[HubSpot Sandbox] Done. ${report.summary.duplicateGroups} dup groups, ${report.summary.formattingIssues} fmt, ${report.summary.enrichmentOpportunities} enrich.`);
-            return report;
-          } finally {
-            hubspotSandboxInFlight = null;
-          }
-        })();
-      }
-      const payload = await hubspotSandboxInFlight;
-      res.json({ ...payload, fromCache: false });
+      const wasWarm = !refresh && !!hubspotSandboxCache && hubspotSandboxCache.expiresAt > Date.now();
+      const entry = await getSandboxCacheEntry(refresh);
+      const ignoredRows = await storage.listHubspotIgnoredIssues();
+      const ignoredSet = new Set(ignoredRows.map(r => r.actionId));
+      const filtered = applySandboxIgnoreFilter(entry.payload, ignoredSet);
+      res.json({ ...filtered, ignoredCount: ignoredRows.length, fromCache: wasWarm });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Unknown error";
       console.error("[HubSpot Sandbox] Error:", message);
@@ -223,19 +307,8 @@ export async function registerRoutes(app: Express): Promise<void> {
         }
       }
 
-      let report: SandboxContactQualityReport;
-      const now = Date.now();
-      if (hubspotSandboxCache && hubspotSandboxCache.expiresAt > now) {
-        report = hubspotSandboxCache.payload;
-      } else {
-        console.log("[HubSpot Sandbox] Apply: cache cold — refreshing before applying...");
-        const fetched = await fetchAllSandboxContacts();
-        report = analyzeSandboxContacts(fetched.contacts, {
-          wasTruncated: fetched.wasTruncated,
-          maxContactsConsidered: fetched.maxContactsConsidered,
-        });
-        hubspotSandboxCache = { payload: report, expiresAt: Date.now() + HUBSPOT_QUALITY_TTL_MS };
-      }
+      const entry = await getSandboxCacheEntry();
+      const report = entry.payload;
 
       const fixMap = collectSandboxActions(report);
       const results: SandboxApplyFixResult[] = [];
@@ -413,10 +486,191 @@ export async function registerRoutes(app: Express): Promise<void> {
         if (status === "undone") hubspotSandboxCache = null;
         return res.json({ entry: updated });
       }
+      if (entry.kind === "delete") {
+        // Deleted (archived) contacts are reconstructed from their pre-delete
+        // snapshot exactly like a merge undo — new HubSpot records, no history.
+        const deleted: { id: string; properties: Record<string, string | null> }[] =
+          Array.isArray(detail.deleted) ? detail.deleted : [];
+        if (deleted.length === 0) {
+          const updated = await storage.updateHubspotChangeLogUndo(id, "undo_failed", {
+            message: "No pre-delete snapshot was captured — undo is not available for this entry.",
+          });
+          return res.status(409).json({ entry: updated, error: "No snapshot available — cannot reconstruct." });
+        }
+        const result = await undoSandboxMergeFix(deleted);
+        const fullSuccess = result.skipped.length === 0;
+        const status: "undone" | "undo_failed" = result.recreatedIds.length > 0 ? "undone" : "undo_failed";
+        const undoResult = {
+          recreatedIds: result.recreatedIds,
+          skipped: result.skipped,
+          strippedUniqueFieldsFor: result.strippedUniqueFields,
+          message: fullSuccess
+            ? `Reconstructed ${result.recreatedIds.length} contact(s) as NEW HubSpot records (engagement history is not restored).`
+            : `Reconstructed ${result.recreatedIds.length} of ${deleted.length}; ${result.skipped.length} could not be recreated.`,
+        };
+        const updated = await storage.updateHubspotChangeLogUndo(id, status, undoResult);
+        if (status === "undone") hubspotSandboxCache = null;
+        return res.json({ entry: updated });
+      }
       return res.status(400).json({ error: `Unsupported kind: ${entry.kind}` });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Unknown error";
       console.error("[HubSpot Sandbox Undo] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // GET /api/hubspot/sandbox-search-contacts?q=phrase
+  // Free-text search across cached contacts (for the Bulk Delete tab).
+  app.get("/api/hubspot/sandbox-search-contacts", async (req, res) => {
+    try {
+      const q = typeof req.query.q === "string" ? req.query.q : "";
+      if (!q.trim()) return res.json({ query: q, matches: [] });
+      const entry = await getSandboxCacheEntry();
+      const matches = searchSandboxContacts(entry.contacts, q)
+        .slice(0, 500)
+        .map(c => toSandboxBulkRow(c, entry.refData));
+      res.json({ query: q, matches, hubspotPortalId: entry.refData.portalId });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Search] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // GET /api/hubspot/sandbox-bulk-suggestions
+  // Heuristic "likely junk" groupings the user can review and mass-delete.
+  app.get("/api/hubspot/sandbox-bulk-suggestions", async (_req, res) => {
+    try {
+      const entry = await getSandboxCacheEntry();
+      const byId = new Map(entry.contacts.map(c => [c.id, c]));
+      const groups = suggestSandboxBulkDelete(entry.contacts).map(g => ({
+        id: g.id,
+        label: g.label,
+        description: g.description,
+        count: g.contactIds.length,
+        contacts: g.contactIds
+          .map(id => byId.get(id))
+          .filter((c): c is SandboxHubSpotContact => !!c)
+          .slice(0, 500)
+          .map(c => toSandboxBulkRow(c, entry.refData)),
+      }));
+      res.json({ groups, hubspotPortalId: entry.refData.portalId });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Bulk Suggestions] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // POST /api/hubspot/sandbox-bulk-delete  Body: { contactIds: string[] }
+  // Snapshots the contacts (so the delete can be undone), archives them in
+  // HubSpot, and writes a change-log entry of kind "delete".
+  app.post("/api/hubspot/sandbox-bulk-delete", async (req, res) => {
+    try {
+      const body = req.body as { contactIds?: unknown };
+      if (!body || !Array.isArray(body.contactIds) || body.contactIds.length === 0) {
+        return res.status(400).json({ error: "contactIds (non-empty array) is required" });
+      }
+      if (body.contactIds.length > 500) {
+        return res.status(400).json({ error: "Cannot delete more than 500 contacts per request" });
+      }
+      const ids: string[] = [];
+      for (const id of body.contactIds) {
+        if (typeof id !== "string" || !/^\d+$/.test(id)) {
+          return res.status(400).json({ error: `Invalid contact id: ${String(id)}` });
+        }
+        ids.push(id);
+      }
+      const uniqueIds = Array.from(new Set(ids));
+
+      // Snapshot BEFORE archiving so undo can reconstruct them.
+      let snapshot: Map<string, Record<string, string | null>> | null = null;
+      let snapshotError: string | null = null;
+      try {
+        snapshot = await snapshotSandboxContacts(uniqueIds);
+      } catch (e: unknown) {
+        snapshotError = e instanceof Error ? e.message : "Unknown snapshot error";
+        console.warn(`[HubSpot Sandbox] Bulk-delete snapshot failed: ${snapshotError}`);
+      }
+
+      const { archivedIds, failed } = await archiveSandboxContacts(uniqueIds);
+
+      if (archivedIds.length > 0) {
+        hubspotSandboxCache = null; // audit + search caches are now stale
+        const deleted = archivedIds.map(id => ({ id, properties: snapshot?.get(id) ?? {} }));
+        try {
+          await storage.createHubspotChangeLog({
+            actionId: `delete:${archivedIds.slice().sort().join(",")}:${Date.now()}`,
+            kind: "delete",
+            issueType: "bulk-delete",
+            summary: `Deleted ${archivedIds.length} contact(s) via Bulk Delete`,
+            primaryContactId: null,
+            affectedContactIds: archivedIds,
+            detail: { deleted, snapshotError },
+            resultMessage: failed.length > 0 ? `${failed.length} could not be archived.` : null,
+            status: "active",
+            undoneAt: null,
+            undoResult: null,
+          });
+        } catch (logErr: unknown) {
+          const m = logErr instanceof Error ? logErr.message : "Unknown error";
+          console.error(`[HubSpot Sandbox] Failed to write bulk-delete change log: ${m}`);
+        }
+      }
+
+      res.json({ archivedCount: archivedIds.length, archivedIds, failed, totalRequested: uniqueIds.length });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Bulk Delete] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // GET /api/hubspot/sandbox-ignored-issues
+  app.get("/api/hubspot/sandbox-ignored-issues", async (_req, res) => {
+    try {
+      const rows = await storage.listHubspotIgnoredIssues();
+      res.json({ entries: rows });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Ignored Issues] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // POST /api/hubspot/sandbox-ignored-issues  Body: { actionId, category, label, summary, contactId? }
+  app.post("/api/hubspot/sandbox-ignored-issues", async (req, res) => {
+    try {
+      const b = req.body as { actionId?: unknown; category?: unknown; label?: unknown; summary?: unknown; contactId?: unknown };
+      if (typeof b?.actionId !== "string" || !b.actionId) {
+        return res.status(400).json({ error: "actionId is required" });
+      }
+      const row = await storage.createHubspotIgnoredIssue({
+        actionId: b.actionId,
+        category: typeof b.category === "string" && b.category ? b.category : "other",
+        label: typeof b.label === "string" && b.label ? b.label : "Ignored issue",
+        summary: typeof b.summary === "string" && b.summary ? b.summary : b.actionId,
+        contactId: typeof b.contactId === "string" && b.contactId ? b.contactId : null,
+      });
+      res.json({ entry: row });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Ignore] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // DELETE /api/hubspot/sandbox-ignored-issues/:id  (restore an ignored issue)
+  app.delete("/api/hubspot/sandbox-ignored-issues/:id", async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ error: "Invalid id" });
+      await storage.deleteHubspotIgnoredIssue(id);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[HubSpot Sandbox Restore Ignore] Error:", message);
       res.status(500).json({ error: message });
     }
   });

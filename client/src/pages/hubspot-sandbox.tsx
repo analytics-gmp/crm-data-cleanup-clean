@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import { Link } from "wouter";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -56,14 +56,30 @@ import {
   Briefcase,
   Ticket,
   Building2,
+  Trash2,
+  Search,
+  Filter,
+  EyeOff,
+  RotateCcw,
+  Tag,
+  UserCircle,
+  Layers,
 } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 // ── Change-log types (mirror shared/schema.ts hubspotChangeLog) ────────
 interface ChangeLogEntry {
   id: number;
   createdAt: string;
   actionId: string;
-  kind: "merge" | "update";
+  kind: "merge" | "update" | "delete";
   issueType: string;
   summary: string;
   primaryContactId: string | null;
@@ -102,14 +118,34 @@ interface ApplyFixResult {
   message?: string;
 }
 
+interface DuplicateMember {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  company: string | null;
+  hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
+}
+
 interface DuplicateGroup {
   key: string;
   reason: "email" | "phone" | "name" | "similar-email";
   contactIds: string[];
-  sample: { id: string; name: string; email: string | null; phone: string | null; company: string | null }[];
+  sample: DuplicateMember[];
   count: number;
+  brands: string[];
   actionId: string;
   fix: ProposedFix;
+}
+
+interface ContactIssueRef {
+  actionId: string;
+  category: "duplicate" | "formatting" | "enrichment";
+  label: string;
+  fixable: boolean;
 }
 
 interface ContactSample {
@@ -119,9 +155,34 @@ interface ContactSample {
   phone: string | null;
   company: string | null;
   hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
   detail?: string;
   actionId?: string;
   fix?: ProposedFix;
+}
+
+interface BulkContactRow {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  company: string | null;
+  hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
+}
+
+interface IgnoredIssue {
+  id: number;
+  createdAt: string;
+  actionId: string;
+  category: string;
+  label: string;
+  summary: string;
+  contactId: string | null;
 }
 
 interface IssueBucket {
@@ -138,6 +199,9 @@ interface ContactQualityReport {
   wasTruncated: boolean;
   maxContactsConsidered: number;
   hubspotPortalId: string;
+  availableBrands: { id: string; name: string }[];
+  contactIssues: Record<string, ContactIssueRef[]>;
+  ignoredCount?: number;
   summary: {
     duplicateGroups: number;
     duplicateContacts: number;
@@ -210,6 +274,14 @@ interface ApplyContext {
   /** True while ANY apply is in flight — used to disable every Apply trigger
    *  on the page so two concurrent requests can't race against the same row. */
   applyInFlight: boolean;
+  /** contactId → its issues across every category (only contacts with >1). */
+  contactIssues: Record<string, ContactIssueRef[]>;
+  /** Apply every fixable issue for a single contact in one confirmation. */
+  fixAllForContact: (contactId: string) => void;
+  /** Permanently ignore an issue (hidden from live lists across refreshes). */
+  ignoreIssue: (args: { actionId: string; category: string; label: string; summary: string; contactId?: string | null }) => void;
+  /** actionId currently being ignored (pending state). */
+  ignoringActionId: string | null;
 }
 
 // ── Small UI helpers ───────────────────────────────────────────────────
@@ -315,12 +387,40 @@ function FixPreview({ fix }: { fix: ProposedFix }) {
   );
 }
 
-// ── Plain contact row (used inside duplicate groups for member display) ─
-function ContactRow({ s, portalId }: {
-  s: { id: string; name: string; email: string | null; phone: string | null; company: string | null };
-  portalId: string;
+// ── Shared meta line: owner, account manager, brand badges ─────────────
+function ContactMetaLine({
+  ownerName,
+  accountManagerName,
+  brands,
+}: {
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
 }) {
-  const url = `https://app.hubspot.com/contacts/${portalId}/contact/${s.id}`;
+  if (!ownerName && !accountManagerName && (!brands || brands.length === 0)) return null;
+  return (
+    <div className="flex items-center gap-3 mt-1 text-[11px] text-muted-foreground flex-wrap" data-testid="contact-meta">
+      {ownerName && (
+        <span className="flex items-center gap-1" title="Contact owner">
+          <UserCircle className="w-3 h-3" /> {ownerName}
+        </span>
+      )}
+      {accountManagerName && (
+        <span className="flex items-center gap-1" title="Account manager">
+          <Briefcase className="w-3 h-3" /> {accountManagerName}
+        </span>
+      )}
+      {brands?.map(b => (
+        <Badge key={b} variant="outline" className="text-[10px] py-0 px-1 gap-0.5">
+          <Tag className="w-2.5 h-2.5" /> {b}
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
+// ── Plain contact row (used inside duplicate groups for member display) ─
+function ContactRow({ s }: { s: DuplicateMember }) {
   return (
     <div className="flex items-center justify-between gap-3 py-2 border-b border-border/50 last:border-0" data-testid={`contact-row-${s.id}`}>
       <div className="min-w-0 flex-1">
@@ -332,9 +432,10 @@ function ContactRow({ s, portalId }: {
           {s.email && <span className="flex items-center gap-1 truncate"><Mail className="w-3 h-3" />{s.email}</span>}
           {s.phone && <span className="flex items-center gap-1"><Phone className="w-3 h-3" />{s.phone}</span>}
         </div>
+        <ContactMetaLine ownerName={s.ownerName} accountManagerName={s.accountManagerName} brands={s.brands} />
       </div>
       <a
-        href={url}
+        href={s.hubspotUrl}
         target="_blank"
         rel="noreferrer"
         className="text-xs text-primary hover:underline flex items-center gap-1 shrink-0"
@@ -342,6 +443,44 @@ function ContactRow({ s, portalId }: {
       >
         Open <ExternalLink className="w-3 h-3" />
       </a>
+    </div>
+  );
+}
+
+// ── Cross-category badges + "fix all for contact" (#7) ─────────────────
+function CrossCategoryFlags({ contactId, currentActionId, ctx }: {
+  contactId: string;
+  currentActionId?: string;
+  ctx: ApplyContext;
+}) {
+  const issues = ctx.contactIssues[contactId] ?? [];
+  // Only surface OTHER issues (in different categories/actions) for this contact.
+  const others = issues.filter(i => i.actionId !== currentActionId);
+  if (others.length === 0) return null;
+  const fixableCount = issues.filter(i => i.fixable).length;
+  return (
+    <div className="flex items-center gap-2 mt-1 flex-wrap" data-testid={`cross-flags-${contactId}`}>
+      <span className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+        <Layers className="w-3 h-3" /> Also has:
+      </span>
+      {others.map(i => (
+        <Badge key={i.actionId} variant="outline" className="text-[10px] py-0 px-1 border-amber-500/60 text-amber-700 dark:text-amber-400">
+          {i.category}: {i.label}
+        </Badge>
+      ))}
+      {fixableCount > 1 && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-6 px-2 text-[11px]"
+          onClick={() => ctx.fixAllForContact(contactId)}
+          disabled={ctx.applyInFlight}
+          data-testid={`button-fix-all-${contactId}`}
+        >
+          <Wand2 className="w-3 h-3 mr-1" />
+          Fix all {fixableCount} for this contact
+        </Button>
+      )}
     </div>
   );
 }
@@ -380,7 +519,9 @@ function ActionableRow({ s, ctx }: { s: ContactSample; ctx: ApplyContext }) {
           {s.phone && <span className="flex items-center gap-1"><Phone className="w-3 h-3" />{s.phone}</span>}
           {s.detail && <span className="italic truncate">{s.detail}</span>}
         </div>
+        <ContactMetaLine ownerName={s.ownerName} accountManagerName={s.accountManagerName} brands={s.brands} />
         {fix && <FixPreview fix={fix} />}
+        <CrossCategoryFlags contactId={s.id} currentActionId={actionId} ctx={ctx} />
       </div>
       <div className="flex flex-col items-end gap-1.5 shrink-0">
         {!isManual && actionId && (
@@ -393,6 +534,20 @@ function ActionableRow({ s, ctx }: { s: ContactSample; ctx: ApplyContext }) {
           >
             {isPending ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Wand2 className="w-3 h-3 mr-1" />}
             Apply
+          </Button>
+        )}
+        {actionId && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-xs"
+            onClick={() => ctx.ignoreIssue({ actionId, category: "formatting/enrichment", label: s.detail || s.name, summary: `${s.name}${s.detail ? ` — ${s.detail}` : ""}`, contactId: s.id })}
+            disabled={ctx.ignoringActionId === actionId}
+            title="Hide this issue from the live list permanently"
+            data-testid={`button-ignore-${actionId}`}
+          >
+            {ctx.ignoringActionId === actionId ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <EyeOff className="w-3 h-3 mr-1" />}
+            Ignore
           </Button>
         )}
         <a
@@ -416,7 +571,7 @@ function reasonLabel(r: DuplicateGroup["reason"]): { label: string; tip: string 
   return { label: "Same name", tip: "Same first and last name. Could be the same person across multiple records, or two different people who share a name — confirm via email or phone before merging." };
 }
 
-function DuplicateGroupCard({ g, portalId, ctx }: { g: DuplicateGroup; portalId: string; ctx: ApplyContext }) {
+function DuplicateGroupCard({ g, ctx }: { g: DuplicateGroup; ctx: ApplyContext }) {
   const r = reasonLabel(g.reason);
   const status = ctx.statusOf(g.actionId);
   const isApplied = status.status === "applied";
@@ -441,6 +596,11 @@ function DuplicateGroupCard({ g, portalId, ctx }: { g: DuplicateGroup; portalId:
                 <Badge variant="secondary">{r.label}</Badge>
                 <span className="text-sm font-medium">{g.count} contacts</span>
                 <StatusBadge status={status.status} message={status.message} />
+                {g.brands?.map(b => (
+                  <Badge key={b} variant="outline" className="text-[10px] py-0 px-1 gap-0.5">
+                    <Tag className="w-2.5 h-2.5" /> {b}
+                  </Badge>
+                ))}
               </div>
               <p className="text-xs text-muted-foreground mt-1 truncate" title={g.key}>
                 Key: <span className="font-mono">{g.key}</span>
@@ -468,6 +628,17 @@ function DuplicateGroupCard({ g, portalId, ctx }: { g: DuplicateGroup; portalId:
               <Settings2 className="w-3 h-3 mr-1" />
               Customize
             </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => ctx.ignoreIssue({ actionId: g.actionId, category: "duplicate", label: r.label, summary: `${r.label} · ${g.count} contacts · ${g.key}`, contactId: primaryId })}
+              disabled={isApplied || ctx.ignoringActionId === g.actionId}
+              title="Hide this duplicate group from the live list permanently"
+              data-testid={`button-ignore-${g.actionId}`}
+            >
+              {ctx.ignoringActionId === g.actionId ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <EyeOff className="w-3 h-3 mr-1" />}
+              Ignore
+            </Button>
           </div>
         </div>
       </CardHeader>
@@ -477,7 +648,7 @@ function DuplicateGroupCard({ g, portalId, ctx }: { g: DuplicateGroup; portalId:
           <Wand2 className="w-3 h-3 mt-0.5 shrink-0 text-primary" />
           <span>{g.fix.description}</span>
         </div>
-        <div className="rounded-md border border-border/50 p-2">
+        <div className="rounded-md border border-border/50 p-2 overflow-x-auto">
           {g.sample.map(s => (
             <div key={s.id} className="relative">
               {primaryId === s.id && (
@@ -485,7 +656,8 @@ function DuplicateGroupCard({ g, portalId, ctx }: { g: DuplicateGroup; portalId:
                   primary (kept)
                 </Badge>
               )}
-              <ContactRow s={s} portalId={portalId} />
+              <ContactRow s={s} />
+              <CrossCategoryFlags contactId={s.id} currentActionId={g.actionId} ctx={ctx} />
             </div>
           ))}
           {g.count > g.sample.length && (
@@ -536,6 +708,12 @@ function MergeCustomizeDialog({
   const [showOnlyConflicts, setShowOnlyConflicts] = useState(true);
   // field key -> contactId of the picked value
   const [picks, setPicks] = useState<Map<string, string>>(new Map());
+  // Phone-conflict routing: contactId whose (losing) phone value should be
+  // preserved -> which additional-phone slot to write it into. Lets the user
+  // keep a conflicting phone number instead of discarding it on merge.
+  const [phoneRouting, setPhoneRouting] = useState<
+    Map<string, "additional_phone_numbers" | "additional_phone_number_2">
+  >(new Map());
   // Selective-merge state: which contacts in the group to actually merge,
   // and which one to keep as the primary. Initialized from server preview
   // (all included, server's oldest-wins primary). Both can be edited per
@@ -593,6 +771,7 @@ function MergeCustomizeDialog({
       next.set(f.key, previewQuery.data.primaryContactId);
     }
     setPicks(next);
+    setPhoneRouting(new Map());
     setIncludedIds(new Set(previewQuery.data.contacts.map(c => c.id)));
     setPrimaryId(previewQuery.data.primaryContactId);
     initializedKey.current = sessionKey;
@@ -693,6 +872,25 @@ function MergeCustomizeDialog({
       const v = f.values.find(x => x.contactId === pickId);
       if (v) chosen[f.key] = v.value ?? "";
     }
+    // Phone-conflict routing: preserve losing phone numbers by writing them
+    // into the additional-phone slots the user selected. The winning phone is
+    // whatever is picked for the `phone` field (defaults to primary); routed
+    // contacts must be included and must not be the winner. Each slot holds a
+    // single value, so if the user routes two numbers to the same slot the
+    // last one applied wins.
+    const phoneField = fieldsForIncluded.find(f => f.key === "phone");
+    if (phoneField && phoneRouting.size > 0) {
+      const winnerId = (() => {
+        const pid = picks.get("phone");
+        return pid && includedIds.has(pid) ? pid : primaryId;
+      })();
+      for (const [cid, slot] of Array.from(phoneRouting.entries())) {
+        if (!includedIds.has(cid) || cid === winnerId) continue;
+        const val = (phoneField.values.find(x => x.contactId === cid)?.value ?? "").trim();
+        if (!val) continue;
+        chosen[slot] = val;
+      }
+    }
     // Only flag selective merge to the server when the user actually narrowed
     // the group or promoted a different primary — avoids unnecessary override
     // payloads for plain custom-field merges.
@@ -712,6 +910,10 @@ function MergeCustomizeDialog({
 
   const numContacts = previewQuery.data?.contacts.length ?? ids.length;
   const gridCols = `200px repeat(${numContacts}, minmax(160px, 1fr))`;
+  // Minimum width so the field/contact matrix keeps readable column widths and
+  // scrolls horizontally (rather than crushing columns) when there are many
+  // contacts on a narrow screen.
+  const gridMinWidth = 200 + numContacts * 180;
   const includedCount = includedIds.size;
   const canApply =
     !!previewQuery.data &&
@@ -780,7 +982,8 @@ function MergeCustomizeDialog({
             </div>
 
             <ScrollArea className="flex-1 -mx-2 max-h-[55vh]">
-              <div className="px-2">
+              <div className="px-2 overflow-x-auto">
+               <div style={{ minWidth: gridMinWidth }}>
                 <div
                   className="grid gap-2 text-xs font-medium text-muted-foreground py-2 sticky top-0 bg-background z-10 border-b"
                   style={{ gridTemplateColumns: gridCols }}
@@ -853,9 +1056,18 @@ function MergeCustomizeDialog({
                 ) : (
                   visibleFields.map(f => {
                     const pickedId = picks.get(f.key);
+                    const showPhoneRouting = f.key === "phone" && f.hasConflict;
+                    const phoneWinnerId = pickedId && includedIds.has(pickedId) ? pickedId : primaryId;
+                    const losingPhones = showPhoneRouting
+                      ? (previewQuery.data?.contacts ?? []).filter(c =>
+                          includedIds.has(c.id) &&
+                          c.id !== phoneWinnerId &&
+                          !!(f.values.find(x => x.contactId === c.id)?.value ?? "").trim(),
+                        )
+                      : [];
                     return (
+                      <Fragment key={f.key}>
                       <div
-                        key={f.key}
                         className="grid gap-2 items-start py-2 border-b border-border/30"
                         style={{ gridTemplateColumns: gridCols }}
                         data-testid={`field-row-${f.key}`}
@@ -922,9 +1134,50 @@ function MergeCustomizeDialog({
                           );
                         })}
                       </div>
+                      {showPhoneRouting && losingPhones.length > 0 && (
+                        <div
+                          className="ml-2 mb-2 rounded border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1.5"
+                          data-testid="panel-phone-routing"
+                        >
+                          <p className="text-[11px] text-muted-foreground">
+                            Keep the other phone number(s) instead of discarding them — route each into an additional-phone field on the merged contact:
+                          </p>
+                          {losingPhones.map(c => {
+                            const val = (f.values.find(x => x.contactId === c.id)?.value ?? "").trim();
+                            const current = phoneRouting.get(c.id) ?? "discard";
+                            return (
+                              <div key={c.id} className="flex items-center gap-2 text-xs">
+                                <span className="font-mono break-all flex-1" data-testid={`text-losing-phone-${c.id}`}>{val}</span>
+                                <Select
+                                  value={current}
+                                  onValueChange={(next) =>
+                                    setPhoneRouting(prev => {
+                                      const n = new Map(prev);
+                                      if (next === "discard") n.delete(c.id);
+                                      else n.set(c.id, next as "additional_phone_numbers" | "additional_phone_number_2");
+                                      return n;
+                                    })
+                                  }
+                                >
+                                  <SelectTrigger className="h-7 w-[190px] text-xs" data-testid={`select-phone-routing-${c.id}`}>
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="discard">Discard</SelectItem>
+                                    <SelectItem value="additional_phone_numbers">→ Additional phone 1</SelectItem>
+                                    <SelectItem value="additional_phone_number_2">→ Additional phone 2</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      </Fragment>
                     );
                   })
                 )}
+               </div>
               </div>
             </ScrollArea>
           </>
@@ -976,7 +1229,7 @@ function IssueBucketCard({ b, ctx }: { b: IssueBucket; ctx: ApplyContext }) {
         </div>
       </AccordionTrigger>
       <AccordionContent>
-        <div className="rounded-md border border-border/50 p-2 mt-2">
+        <div className="rounded-md border border-border/50 p-2 mt-2 overflow-x-auto">
           {b.samples.length === 0 ? (
             <p className="text-xs text-muted-foreground p-2">No samples available.</p>
           ) : (
@@ -1006,8 +1259,9 @@ function ChangeLogTab(props: {
   onToggleExpand: (id: number) => void;
   onUndoClick: (entry: ChangeLogEntry) => void;
   undoingId: number | null;
+  portalId: string;
 }) {
-  const { entries, isLoading, expandedIds, onToggleExpand, onUndoClick, undoingId } = props;
+  const { entries, isLoading, expandedIds, onToggleExpand, onUndoClick, undoingId, portalId } = props;
 
   if (isLoading) {
     return (
@@ -1048,6 +1302,7 @@ function ChangeLogTab(props: {
               onToggleExpand={() => onToggleExpand(entry.id)}
               onUndoClick={() => onUndoClick(entry)}
               undoing={undoingId === entry.id}
+              portalId={portalId}
             />
           ))}
         </div>
@@ -1062,11 +1317,13 @@ function ChangeLogRow(props: {
   onToggleExpand: () => void;
   onUndoClick: () => void;
   undoing: boolean;
+  portalId: string;
 }) {
-  const { entry, expanded, onToggleExpand, onUndoClick, undoing } = props;
+  const { entry, expanded, onToggleExpand, onUndoClick, undoing, portalId } = props;
   const when = new Date(entry.createdAt);
   const whenLabel = when.toLocaleString();
   const isMerge = entry.kind === "merge";
+  const isDelete = entry.kind === "delete";
   const numContacts = entry.affectedContactIds.length;
   // For merges with no snapshot we cannot undo at all; mark the button.
   const undoUnavailable = isMerge && (!entry.detail?.secondaries || entry.detail.secondaries.length === 0);
@@ -1090,7 +1347,9 @@ function ChangeLogRow(props: {
         <div className="shrink-0">
           {isMerge
             ? <Badge className="bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-100"><Copy className="w-3 h-3 mr-1" />Merge</Badge>
-            : <Badge className="bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-100"><Wand2 className="w-3 h-3 mr-1" />Update</Badge>}
+            : isDelete
+              ? <Badge className="bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-100"><Trash2 className="w-3 h-3 mr-1" />Delete</Badge>
+              : <Badge className="bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-100"><Wand2 className="w-3 h-3 mr-1" />Update</Badge>}
         </div>
         <div className="flex-1 min-w-0">
           <div className="font-medium text-sm truncate" data-testid={`text-summary-${entry.id}`}>{entry.summary}</div>
@@ -1111,13 +1370,18 @@ function ChangeLogRow(props: {
           Undo
         </Button>
       </div>
-      {expanded && <ChangeLogDetail entry={entry} />}
+      {expanded && <ChangeLogDetail entry={entry} portalId={portalId} />}
     </div>
   );
 }
 
-function ChangeLogDetail({ entry }: { entry: ChangeLogEntry }) {
+function ChangeLogDetail({ entry, portalId }: { entry: ChangeLogEntry; portalId: string }) {
   const isMerge = entry.kind === "merge";
+  const isDelete = entry.kind === "delete";
+  const contactUrl = (id: string) =>
+    portalId
+      ? `https://app.hubspot.com/contacts/${portalId}/record/0-1/${id}`
+      : `https://app.hubspot.com/contacts/record/0-1/${id}`;
   return (
     <div className="border-t p-3 bg-muted/30 text-sm space-y-3">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
@@ -1128,7 +1392,7 @@ function ChangeLogDetail({ entry }: { entry: ChangeLogEntry }) {
             <span key={id}>
               {i > 0 && ", "}
               <a
-                href={`https://app.hubspot.com/contacts/_/contact/${id}`}
+                href={contactUrl(id)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-primary hover:underline"
@@ -1172,6 +1436,47 @@ function ChangeLogDetail({ entry }: { entry: ChangeLogEntry }) {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Delete detail: list the deleted contacts from the pre-delete snapshot */}
+      {isDelete && (
+        <div className="space-y-2">
+          <div className="font-medium text-xs">
+            Deleted contacts (pre-delete snapshot, used to reconstruct on undo)
+          </div>
+          {Array.isArray(entry.detail?.deleted) && entry.detail.deleted.length > 0 ? (
+            entry.detail.deleted.map((d: any) => {
+              const p = d.properties || {};
+              const name = [p.firstname, p.lastname].filter(Boolean).join(" ") || "(no name)";
+              return (
+                <div key={d.id} className="rounded border p-2 bg-background">
+                  <div className="text-xs font-medium">
+                    <a
+                      href={contactUrl(d.id)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary hover:underline"
+                    >
+                      <code>{d.id}</code>
+                    </a>{" "}— {name}
+                  </div>
+                  <div className="text-xs text-muted-foreground grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                    {p.email && <div><strong>email:</strong> {p.email}</div>}
+                    {p.phone && <div><strong>phone:</strong> {p.phone}</div>}
+                    {p.mobilephone && <div><strong>mobile:</strong> {p.mobilephone}</div>}
+                    {p.company && <div><strong>company:</strong> {p.company}</div>}
+                    {p.jobtitle && <div><strong>job title:</strong> {p.jobtitle}</div>}
+                  </div>
+                </div>
+              );
+            })
+          ) : (
+            <div className="text-xs text-amber-700 dark:text-amber-400">
+              No pre-delete snapshot was captured — undo is unavailable.
+              {entry.detail?.snapshotError && <> Reason: {entry.detail.snapshotError}</>}
+            </div>
+          )}
         </div>
       )}
 
@@ -1244,7 +1549,7 @@ function ChangeLogDetail({ entry }: { entry: ChangeLogEntry }) {
               <span key={id}>
                 {i > 0 && ", "}
                 <a
-                  href={`https://app.hubspot.com/contacts/_/contact/${id}`}
+                  href={contactUrl(id)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="text-primary hover:underline"
@@ -1263,13 +1568,111 @@ function ChangeLogDetail({ entry }: { entry: ChangeLogEntry }) {
   );
 }
 
+// ── Ignored issues (Activity tab) ──────────────────────────────────────
+function IgnoredIssuesSection({ entries, onRestore, restoringId }: {
+  entries: IgnoredIssue[];
+  onRestore: (id: number) => void;
+  restoringId: number | null;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <Card data-testid="card-ignored-issues">
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2">
+          <EyeOff className="w-4 h-4" /> Ignored issues
+          <Badge variant="secondary">{entries.length}</Badge>
+        </CardTitle>
+        <CardDescription>
+          These issues are hidden from the live lists and won't reappear on refresh. Restore one to bring it back.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {entries.map(e => (
+          <div
+            key={e.id}
+            className="flex items-center justify-between gap-3 border rounded-md p-2 text-sm"
+            data-testid={`row-ignored-${e.id}`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Badge variant="outline" className="capitalize">{e.category}</Badge>
+                <span className="font-medium truncate">{e.label}</span>
+              </div>
+              <p className="text-xs text-muted-foreground truncate">{e.summary}</p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onRestore(e.id)}
+              disabled={restoringId === e.id}
+              data-testid={`button-restore-ignored-${e.id}`}
+            >
+              {restoringId === e.id
+                ? <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                : <RotateCcw className="w-3 h-3 mr-1" />}
+              Restore
+            </Button>
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+// ── Bulk delete tab ────────────────────────────────────────────────────
+function BulkContactRowItem({ row, checked, onToggle }: {
+  row: BulkContactRow;
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div
+      className="flex items-start gap-3 border rounded-md p-2 hover-elevate"
+      data-testid={`row-bulk-${row.id}`}
+    >
+      <Checkbox
+        checked={checked}
+        onCheckedChange={onToggle}
+        className="mt-1"
+        data-testid={`checkbox-bulk-${row.id}`}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <a
+            href={row.hubspotUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-primary hover:underline truncate"
+            data-testid={`link-bulk-${row.id}`}
+          >
+            {row.name || "(no name)"}
+          </a>
+          {row.brands.map(b => (
+            <Badge key={b} variant="secondary" className="text-[10px]">
+              <Tag className="w-2.5 h-2.5 mr-1" />{b}
+            </Badge>
+          ))}
+        </div>
+        <div className="text-xs text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">
+          {row.email && <span className="truncate"><Mail className="w-3 h-3 inline mr-1" />{row.email}</span>}
+          {row.phone && <span><Phone className="w-3 h-3 inline mr-1" />{row.phone}</span>}
+          {row.company && <span className="truncate"><Building2 className="w-3 h-3 inline mr-1" />{row.company}</span>}
+          {row.ownerName && <span><UserCircle className="w-3 h-3 inline mr-1" />{row.ownerName}</span>}
+          {row.accountManagerName && <span><Layers className="w-3 h-3 inline mr-1" />{row.accountManagerName}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Main page ──────────────────────────────────────────────────────────
 export default function HubSpotSandbox() {
   const qc = useQueryClient();
   const { toast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [dupTab, setDupTab] = useState<"email" | "phone" | "name" | "similar-email">("email");
-  const [tab, setTab] = useState<"duplicates" | "formatting" | "enrichment" | "activity">("duplicates");
+  const [tab, setTab] = useState<"duplicates" | "formatting" | "enrichment" | "bulk" | "activity">("duplicates");
+  const [brandFilter, setBrandFilter] = useState<string>("all");
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [statuses, setStatuses] = useState<Map<string, { status: RowStatus; message?: string }>>(new Map());
@@ -1323,6 +1726,152 @@ export default function HubSpotSandbox() {
     },
   });
 
+  // Ignored issues (persisted). Shown under Activity; ignored issues are also
+  // filtered out of the analysis report server-side so they never re-appear.
+  const { data: ignoredData } = useQuery<{ entries: IgnoredIssue[] }>({
+    queryKey: ["/api/hubspot/sandbox-ignored-issues"],
+  });
+
+  const [ignoringActionId, setIgnoringActionId] = useState<string | null>(null);
+  const ignoreMutation = useMutation({
+    mutationFn: async (args: { actionId: string; category: string; label: string; summary: string; contactId?: string | null }) => {
+      const res = await apiRequest("POST", "/api/hubspot/sandbox-ignored-issues", args);
+      return await res.json();
+    },
+    onMutate: (args) => setIgnoringActionId(args.actionId),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-ignored-issues"] }),
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-contacts-quality"] }),
+      ]);
+      toast({ title: "Issue ignored", description: "Hidden from the live list. Restore it any time from the Activity tab." });
+    },
+    onError: (e: any) => {
+      toast({ title: "Couldn't ignore", description: e?.message || "Unknown error", variant: "destructive" });
+    },
+    onSettled: () => setIgnoringActionId(null),
+  });
+
+  const restoreIgnoredMutation = useMutation({
+    mutationFn: async (id: number) => {
+      const res = await apiRequest("DELETE", `/api/hubspot/sandbox-ignored-issues/${id}`);
+      return await res.json();
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-ignored-issues"] }),
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-contacts-quality"] }),
+      ]);
+      toast({ title: "Restored", description: "The issue is back in the live list." });
+    },
+    onError: (e: any) => {
+      toast({ title: "Couldn't restore", description: e?.message || "Unknown error", variant: "destructive" });
+    },
+  });
+
+  // Bulk delete tab state. Search is debounced client-side; suggestions are a
+  // separate curated list of low-value contacts the server flags.
+  const [bulkQuery, setBulkQuery] = useState("");
+  const [bulkDebounced, setBulkDebounced] = useState("");
+  const [bulkSelected, setBulkSelected] = useState<Set<string>>(new Set());
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setBulkDebounced(bulkQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [bulkQuery]);
+
+  const { data: bulkSearchData, isFetching: bulkSearching } = useQuery<{ query: string; matches: BulkContactRow[]; hubspotPortalId: string }>({
+    queryKey: ["/api/hubspot/sandbox-search-contacts", bulkDebounced],
+    queryFn: async () => {
+      const res = await apiRequest("GET", `/api/hubspot/sandbox-search-contacts?q=${encodeURIComponent(bulkDebounced)}`);
+      return await res.json();
+    },
+    enabled: tab === "bulk" && bulkDebounced.length >= 2,
+  });
+
+  const { data: bulkSuggestData, isFetching: bulkSuggestLoading } = useQuery<{
+    groups: { id: string; label: string; description: string; count: number; contacts: BulkContactRow[] }[];
+    hubspotPortalId: string;
+  }>({
+    queryKey: ["/api/hubspot/sandbox-bulk-suggestions"],
+    enabled: tab === "bulk",
+  });
+
+  // Suggestions arrive grouped by heuristic; flatten to a single de-duped list
+  // for the flat select-all/delete UI (a contact can appear in >1 group). The
+  // brand filter applies here too so the Bulk Delete tab is brand-scoped like
+  // every other category.
+  const bulkRows: BulkContactRow[] = useMemo(() => {
+    let rows: BulkContactRow[];
+    if (bulkDebounced.length >= 2) {
+      rows = bulkSearchData?.matches ?? [];
+    } else {
+      const groups = bulkSuggestData?.groups ?? [];
+      const seen = new Set<string>();
+      rows = [];
+      for (const g of groups) for (const c of g.contacts) {
+        if (!seen.has(c.id)) { seen.add(c.id); rows.push(c); }
+      }
+    }
+    if (brandFilter === "all") return rows;
+    return rows.filter(r => (r.brands ?? []).includes(brandFilter));
+  }, [bulkDebounced, bulkSearchData, bulkSuggestData, brandFilter]);
+
+  const isBulkSearchMode = bulkDebounced.length >= 2;
+
+  // Suggestion mode keeps the server's reason-based grouping (placeholder/test
+  // data, no name, no email, …) so the user can review each junk category with
+  // its own explanation and select-all. Search mode stays a single flat list.
+  // Brand filter narrows each group's contacts and drops now-empty groups.
+  const bulkSuggestionGroups = useMemo(() => {
+    const groups = bulkSuggestData?.groups ?? [];
+    if (brandFilter === "all") return groups;
+    return groups
+      .map(g => ({ ...g, contacts: g.contacts.filter(c => (c.brands ?? []).includes(brandFilter)) }))
+      .filter(g => g.contacts.length > 0);
+  }, [bulkSuggestData, brandFilter]);
+
+  // Guard against deleting contacts the user can no longer see: whenever the
+  // visible set changes (search text, brand filter, suggestion refetch) prune
+  // any selection that isn't currently listed. This keeps `bulkSelected` in
+  // sync with what's on screen so a mass-delete can never remove hidden rows.
+  useEffect(() => {
+    const visible = new Set(bulkRows.map(r => r.id));
+    setBulkSelected(prev => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of Array.from(prev)) {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [bulkRows]);
+
+  const bulkDeleteMutation = useMutation({
+    mutationFn: async (contactIds: string[]) => {
+      const res = await apiRequest("POST", "/api/hubspot/sandbox-bulk-delete", { contactIds });
+      return await res.json() as { archivedCount: number; archivedIds: string[]; failed: { id: string; message: string }[]; totalRequested: number };
+    },
+    onSuccess: async (res) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-contacts-quality"] }),
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-change-log"] }),
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-bulk-suggestions"] }),
+        qc.invalidateQueries({ queryKey: ["/api/hubspot/sandbox-search-contacts", bulkDebounced] }),
+      ]);
+      setBulkSelected(new Set());
+      setBulkConfirmOpen(false);
+      toast({
+        title: "Contacts deleted",
+        description: `${res.archivedCount} deleted${res.failed?.length ? `, ${res.failed.length} failed` : ""}. Undo from the Activity tab.`,
+      });
+    },
+    onError: (e: any) => {
+      toast({ title: "Bulk delete failed", description: e?.message || "Unknown error", variant: "destructive" });
+    },
+  });
+
   // actionId → ProposedFix (for safe lookup when bulk-applying)
   const actionIndex = useMemo(() => {
     const m = new Map<string, ProposedFix>();
@@ -1339,13 +1888,40 @@ export default function HubSpotSandbox() {
     return m;
   }, [data]);
 
+  const brandMatches = (brands: string[] | undefined) =>
+    brandFilter === "all" || (brands ?? []).includes(brandFilter);
+
   const allDups = useMemo(() => {
     if (!data) return [] as DuplicateGroup[];
-    if (dupTab === "email") return data.duplicates.byEmail;
-    if (dupTab === "phone") return data.duplicates.byPhone;
-    if (dupTab === "name") return data.duplicates.byName;
-    return data.duplicates.bySimilarEmail;
-  }, [data, dupTab]);
+    const base =
+      dupTab === "email" ? data.duplicates.byEmail
+      : dupTab === "phone" ? data.duplicates.byPhone
+      : dupTab === "name" ? data.duplicates.byName
+      : data.duplicates.bySimilarEmail;
+    if (brandFilter === "all") return base;
+    return base.filter(g => brandMatches(g.brands));
+  }, [data, dupTab, brandFilter]);
+
+  // Formatting/enrichment buckets filtered by the selected brand. Each bucket's
+  // samples are narrowed and empty buckets dropped so the brand filter reaches
+  // every category, not just duplicates.
+  const filteredFormatting = useMemo(() => {
+    if (!data) return [] as IssueBucket[];
+    if (brandFilter === "all") return data.formatting;
+    return data.formatting
+      .map(b => ({ ...b, samples: b.samples.filter(s => brandMatches(s.brands)) }))
+      .filter(b => b.samples.length > 0)
+      .map(b => ({ ...b, count: b.samples.length }));
+  }, [data, brandFilter]);
+
+  const filteredEnrichment = useMemo(() => {
+    if (!data) return [] as IssueBucket[];
+    if (brandFilter === "all") return data.enrichment;
+    return data.enrichment
+      .map(b => ({ ...b, samples: b.samples.filter(s => brandMatches(s.brands)) }))
+      .filter(b => b.samples.length > 0)
+      .map(b => ({ ...b, count: b.samples.length }));
+  }, [data, brandFilter]);
 
   const applyMutation = useMutation({
     mutationFn: async (vars: {
@@ -1496,7 +2072,7 @@ export default function HubSpotSandbox() {
         }
       }
     } else if (tab === "formatting") {
-      for (const b of data.formatting) for (const s of b.samples) {
+      for (const b of filteredFormatting) for (const s of b.samples) {
         if (s.actionId && s.fix && s.fix.kind !== "manual" && statusOf(s.actionId).status !== "applied") {
           ids.push(s.actionId);
         }
@@ -1519,7 +2095,33 @@ export default function HubSpotSandbox() {
     });
   }
 
-  const ctx: ApplyContext = { selected, toggleSelect, applyOne, applyCustomizedMerge, statusOf, applyInFlight: applyMutation.isPending };
+  // Apply every fixable (non-manual, non-applied) issue for a single contact
+  // across all categories in one confirmation step (#7).
+  function fixAllForContact(contactId: string) {
+    const issues = data?.contactIssues?.[contactId] ?? [];
+    const ids = issues
+      .filter(i => i.fixable && statusOf(i.actionId).status !== "applied")
+      .map(i => i.actionId);
+    const uniqueIds = Array.from(new Set(ids));
+    if (uniqueIds.length === 0) {
+      toast({ title: "Nothing to fix", description: "This contact has no auto-fixable issues left." });
+      return;
+    }
+    startApply(uniqueIds);
+  }
+
+  const ctx: ApplyContext = {
+    selected,
+    toggleSelect,
+    applyOne,
+    applyCustomizedMerge,
+    statusOf,
+    applyInFlight: applyMutation.isPending,
+    contactIssues: data?.contactIssues ?? {},
+    fixAllForContact,
+    ignoreIssue: (args) => ignoreMutation.mutate(args),
+    ignoringActionId,
+  };
 
   // After a refetch, the action index changes. Drop any selected IDs that no
   // longer exist so the user doesn't bulk-apply invisible stale items and get
@@ -1687,6 +2289,24 @@ export default function HubSpotSandbox() {
                   {selectedMergeCount} merge{selectedMergeCount === 1 ? "" : "s"}
                 </Badge>
               )}
+              {(data?.availableBrands?.length ?? 0) > 0 && (
+                <div className="flex items-center gap-1.5 ml-1">
+                  <Filter className="w-3.5 h-3.5 text-muted-foreground" />
+                  <Select value={brandFilter} onValueChange={setBrandFilter}>
+                    <SelectTrigger className="h-8 w-[170px] text-xs" data-testid="select-brand-filter">
+                      <SelectValue placeholder="All brands" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all" data-testid="select-brand-all">All brands</SelectItem>
+                      {data!.availableBrands.map(b => (
+                        <SelectItem key={b.id} value={b.name} data-testid={`select-brand-${b.id}`}>
+                          {b.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               <Button
@@ -1722,8 +2342,8 @@ export default function HubSpotSandbox() {
           </div>
         </div>
 
-        <Tabs value={tab} onValueChange={v => setTab(v as typeof tab)} className="w-full">
-          <TabsList className="grid w-full grid-cols-4">
+        <Tabs value={tab} onValueChange={v => setTab(v as typeof tab)} className="w-full overflow-x-auto">
+          <TabsList className="grid w-full grid-cols-5">
             <TabsTrigger value="duplicates" data-testid="tab-duplicates">
               <Copy className="w-4 h-4 mr-2" /> Duplicates
             </TabsTrigger>
@@ -1732,6 +2352,9 @@ export default function HubSpotSandbox() {
             </TabsTrigger>
             <TabsTrigger value="enrichment" data-testid="tab-enrichment">
               <Sparkles className="w-4 h-4 mr-2" /> Enrichment
+            </TabsTrigger>
+            <TabsTrigger value="bulk" data-testid="tab-bulk">
+              <Trash2 className="w-4 h-4 mr-2" /> Bulk Delete
             </TabsTrigger>
             <TabsTrigger value="activity" data-testid="tab-activity">
               <History className="w-4 h-4 mr-2" /> Activity
@@ -1808,7 +2431,7 @@ export default function HubSpotSandbox() {
               </CardContent></Card>
             ) : (
               <div className="space-y-3">
-                {allDups.map(g => <DuplicateGroupCard key={`${g.reason}-${g.key}`} g={g} portalId={portalId} ctx={ctx} />)}
+                {allDups.map(g => <DuplicateGroupCard key={`${g.reason}-${g.key}`} g={g} ctx={ctx} />)}
                 {(() => {
                   const totalForKey = dupTab === "email" ? data!.duplicateTotals.byEmail
                     : dupTab === "phone" ? data!.duplicateTotals.byPhone
@@ -1843,13 +2466,15 @@ export default function HubSpotSandbox() {
               <div className="space-y-2">
                 {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-16 w-full" />)}
               </div>
-            ) : (data?.formatting.length ?? 0) === 0 ? (
+            ) : filteredFormatting.length === 0 ? (
               <Card><CardContent className="pt-6 text-center text-muted-foreground">
-                No formatting issues detected.
+                {brandFilter === "all"
+                  ? "No formatting issues detected."
+                  : "No formatting issues for the selected brand."}
               </CardContent></Card>
             ) : (
               <Accordion type="multiple" className="space-y-2">
-                {data!.formatting.map(b => <IssueBucketCard key={b.id} b={b} ctx={ctx} />)}
+                {filteredFormatting.map(b => <IssueBucketCard key={b.id} b={b} ctx={ctx} />)}
               </Accordion>
             )}
           </TabsContent>
@@ -1870,14 +2495,154 @@ export default function HubSpotSandbox() {
               <div className="space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-16 w-full" />)}
               </div>
-            ) : (data?.enrichment.length ?? 0) === 0 ? (
+            ) : filteredEnrichment.length === 0 ? (
               <Card><CardContent className="pt-6 text-center text-muted-foreground">
-                No enrichment opportunities detected.
+                {brandFilter === "all"
+                  ? "No enrichment opportunities detected."
+                  : "No enrichment opportunities for the selected brand."}
               </CardContent></Card>
             ) : (
               <Accordion type="multiple" className="space-y-2">
-                {data!.enrichment.map(b => <IssueBucketCard key={b.id} b={b} ctx={ctx} />)}
+                {filteredEnrichment.map(b => <IssueBucketCard key={b.id} b={b} ctx={ctx} />)}
               </Accordion>
+            )}
+          </TabsContent>
+
+          <TabsContent value="bulk" className="mt-4 space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg">Bulk delete contacts</CardTitle>
+                <CardDescription>
+                  Permanently delete low-value or unwanted contacts in one pass. Search by name,
+                  email, phone, or company — or start from the suggested list of likely junk
+                  (no name, no email, no engagement). Deletions are logged and can be undone from
+                  the Activity tab.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="relative">
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={bulkQuery}
+                    onChange={e => setBulkQuery(e.target.value)}
+                    placeholder="Search contacts to delete (min 2 characters)…"
+                    className="pl-9"
+                    data-testid="input-bulk-search"
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground" data-testid="text-bulk-mode">
+                  {bulkDebounced.length >= 2
+                    ? `Search results for "${bulkDebounced}"`
+                    : "Showing suggested contacts to review. Type to search all contacts."}
+                </p>
+              </CardContent>
+            </Card>
+
+            {(bulkSearching || bulkSuggestLoading) ? (
+              <div className="space-y-2">
+                {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-16 w-full" />)}
+              </div>
+            ) : bulkRows.length === 0 ? (
+              <Card><CardContent className="pt-6 text-center text-muted-foreground" data-testid="text-bulk-empty">
+                {bulkDebounced.length >= 2
+                  ? "No contacts match your search."
+                  : "No suggested contacts to review right now."}
+              </CardContent></Card>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      checked={bulkRows.length > 0 && bulkRows.every(r => bulkSelected.has(r.id))}
+                      onCheckedChange={(checked) => {
+                        setBulkSelected(prev => {
+                          const next = new Set(prev);
+                          if (checked) bulkRows.forEach(r => next.add(r.id));
+                          else bulkRows.forEach(r => next.delete(r.id));
+                          return next;
+                        });
+                      }}
+                      data-testid="checkbox-bulk-select-all"
+                    />
+                    <span className="text-sm" data-testid="text-bulk-selected-count">
+                      {bulkSelected.size} selected · {bulkRows.length} shown
+                    </span>
+                  </div>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={bulkSelected.size === 0 || bulkDeleteMutation.isPending}
+                    onClick={() => setBulkConfirmOpen(true)}
+                    data-testid="button-bulk-delete"
+                  >
+                    {bulkDeleteMutation.isPending
+                      ? <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      : <Trash2 className="w-4 h-4 mr-2" />}
+                    Delete {bulkSelected.size} contact{bulkSelected.size === 1 ? "" : "s"}
+                  </Button>
+                </div>
+                {isBulkSearchMode ? (
+                  bulkRows.map(row => (
+                    <BulkContactRowItem
+                      key={row.id}
+                      row={row}
+                      checked={bulkSelected.has(row.id)}
+                      onToggle={() => setBulkSelected(prev => {
+                        const next = new Set(prev);
+                        if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
+                        return next;
+                      })}
+                    />
+                  ))
+                ) : (
+                  bulkSuggestionGroups.map(group => {
+                    const allInGroup = group.contacts.length > 0 &&
+                      group.contacts.every(c => bulkSelected.has(c.id));
+                    return (
+                      <div key={group.id} className="space-y-2" data-testid={`group-bulk-${group.id}`}>
+                        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2">
+                          <div className="flex items-start gap-2">
+                            <Checkbox
+                              className="mt-0.5"
+                              checked={allInGroup}
+                              onCheckedChange={(checked) => {
+                                setBulkSelected(prev => {
+                                  const next = new Set(prev);
+                                  if (checked) group.contacts.forEach(c => next.add(c.id));
+                                  else group.contacts.forEach(c => next.delete(c.id));
+                                  return next;
+                                });
+                              }}
+                              data-testid={`checkbox-bulk-group-${group.id}`}
+                            />
+                            <div>
+                              <p className="text-sm font-medium" data-testid={`text-bulk-group-label-${group.id}`}>
+                                {group.label}
+                              </p>
+                              <p className="text-xs text-muted-foreground">{group.description}</p>
+                            </div>
+                          </div>
+                          <span className="text-xs text-muted-foreground whitespace-nowrap" data-testid={`text-bulk-group-count-${group.id}`}>
+                            {group.contacts.length} contact{group.contacts.length === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        {group.contacts.map(row => (
+                          <BulkContactRowItem
+                            key={`${group.id}-${row.id}`}
+                            row={row}
+                            checked={bulkSelected.has(row.id)}
+                            onToggle={() => setBulkSelected(prev => {
+                              const next = new Set(prev);
+                              if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
+                              return next;
+                            })}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             )}
           </TabsContent>
 
@@ -1905,6 +2670,7 @@ export default function HubSpotSandbox() {
             <ChangeLogTab
               entries={changeLogData?.entries ?? []}
               isLoading={changeLogLoading}
+              portalId={portalId}
               expandedIds={expandedLogIds}
               onToggleExpand={(id) => {
                 setExpandedLogIds(prev => {
@@ -1915,6 +2681,12 @@ export default function HubSpotSandbox() {
               }}
               onUndoClick={setUndoConfirmEntry}
               undoingId={undoMutation.isPending ? undoMutation.variables ?? null : null}
+            />
+
+            <IgnoredIssuesSection
+              entries={ignoredData?.entries ?? []}
+              onRestore={(id) => restoreIgnoredMutation.mutate(id)}
+              restoringId={restoreIgnoredMutation.isPending ? restoreIgnoredMutation.variables ?? null : null}
             />
           </TabsContent>
         </Tabs>
@@ -1996,6 +2768,34 @@ export default function HubSpotSandbox() {
               data-testid="button-confirm-apply"
             >
               Apply {pendingActionIds.length}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={bulkConfirmOpen} onOpenChange={setBulkConfirmOpen}>
+        <AlertDialogContent data-testid="dialog-confirm-bulk-delete">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Delete {bulkSelected.size} contact{bulkSelected.size === 1 ? "" : "s"}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently deletes {bulkSelected.size} contact{bulkSelected.size === 1 ? "" : "s"} from HubSpot.
+              The deletion is recorded in the <strong>Activity</strong> tab and can be undone there (contacts
+              are recreated as new records without their original engagement history).
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="button-bulk-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => {
+                const visible = new Set(bulkRows.map(r => r.id));
+                bulkDeleteMutation.mutate(Array.from(bulkSelected).filter(id => visible.has(id)));
+              }}
+              data-testid="button-bulk-confirm"
+            >
+              Delete {bulkSelected.size}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

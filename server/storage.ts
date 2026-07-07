@@ -2,8 +2,11 @@ import { eq, desc } from "drizzle-orm";
 import { db } from "./db";
 import {
   hubspotChangeLog,
+  hubspotIgnoredIssues,
   type HubspotChangeLog,
   type InsertHubspotChangeLog,
+  type HubspotIgnoredIssue,
+  type InsertHubspotIgnoredIssue,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -15,6 +18,9 @@ export interface IStorage {
     status: "undone" | "undo_failed",
     undoResult: unknown,
   ): Promise<HubspotChangeLog>;
+  listHubspotIgnoredIssues(): Promise<HubspotIgnoredIssue[]>;
+  createHubspotIgnoredIssue(entry: InsertHubspotIgnoredIssue): Promise<HubspotIgnoredIssue>;
+  deleteHubspotIgnoredIssue(id: number): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -47,6 +53,29 @@ export class DatabaseStorage implements IStorage {
       .where(eq(hubspotChangeLog.id, id))
       .returning();
     return row;
+  }
+
+  async listHubspotIgnoredIssues(): Promise<HubspotIgnoredIssue[]> {
+    return await db
+      .select()
+      .from(hubspotIgnoredIssues)
+      .orderBy(desc(hubspotIgnoredIssues.createdAt));
+  }
+
+  async createHubspotIgnoredIssue(entry: InsertHubspotIgnoredIssue): Promise<HubspotIgnoredIssue> {
+    const [row] = await db
+      .insert(hubspotIgnoredIssues)
+      .values(entry)
+      .onConflictDoUpdate({
+        target: hubspotIgnoredIssues.actionId,
+        set: { category: entry.category, label: entry.label, summary: entry.summary, contactId: entry.contactId ?? null },
+      })
+      .returning();
+    return row;
+  }
+
+  async deleteHubspotIgnoredIssue(id: number): Promise<void> {
+    await db.delete(hubspotIgnoredIssues).where(eq(hubspotIgnoredIssues.id, id));
   }
 }
 
