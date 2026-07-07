@@ -1,0 +1,19 @@
+a few enhancements i'd like to make:
+
+1. i'd like to add another editing option in a tab next to "enrichment" tab.  this will be called "bulk delete" and it will allow the user to mass delete issues.  the user should be able to search all the contacts that share a certain phrase.  for example, the user types into a text box "#NAME" and all the contacts with that phrase in their contact populate, and the user has the option to mass delete.  it would also be nice if the application could spot common issues that don't look right and suggest groups of contacts that might make sense to bulk delete, like the "#NAME" example
+
+2. also it looks on any contact when you click on the "open" link, it takes you to the wrong URL in a new tab and doesn't load the contact.  please review.
+
+3.  if there are duplicates that apply to more than 20 contacts it doesn't load all of the contacts -- but all contacts should load
+
+4. if there are more contacts than are visible on the screen, horizontal scrolling is not possible, but it should be possible - scrolling should be present.
+
+5. in duplicates, in account manager and contact owner, it looks like you are just bringing in HubSpot User IDs, but you should bring in the actual HubSpot user name so that someone knows who it is.
+
+6. in duplicates if phone numbers are conflicting can you have the option of pushing the second phone number to "additional phone number 1" or "additional phone number 2" fields
+
+7.  if you are in one of the cleanup categories "Duplicates", "formatting", "enrichment" it is possible that one contact in one category also has other issues in other categories.  if you are working on a duplicate, it should flag to the user that there is also a formatting and/or enrichment issue, and the user should be able to correct all of the issues all at once
+
+8.  in any category "duplicates", "formatting" or "enrichment" as you review the issues, you should be able to click "ignore" and the contact will be removed from the list of issues, and will NOT pop up again.  so if you click ignore, perhaps it is captured on the activity tab as a separate tab "ignored issues" that you can then choose to move back to the live issues list to resolve
+
+9. i'd like to add a filter drop down at the top of the screen that allows the user to filter by "brands" field in the contact.  so someone can filter down just Gold Medal Pools contacts, or Andy's, Westside, etc

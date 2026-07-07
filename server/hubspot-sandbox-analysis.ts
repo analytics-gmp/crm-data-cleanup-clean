@@ -25,6 +25,128 @@ function getHubSpotToken(): string {
   return key;
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// Reference data — portal id + id→name maps for owners, account managers,
+// and business units (brands). Fetched once per analysis run and threaded
+// through so samples can display real names instead of opaque ids.
+
+export interface ReferenceData {
+  /** Real portal id, resolved from the account-info API (falls back to the
+   *  configured env var, then ""). Used to build correct deep links. */
+  portalId: string;
+  /** ownerId → display name (or email). */
+  owners: Record<string, string>;
+  /** account_manager option value → label. */
+  accountManagers: Record<string, string>;
+  /** business unit id → label (brand name). */
+  brands: Record<string, string>;
+}
+
+export const EMPTY_REFERENCE_DATA: ReferenceData = {
+  portalId: HUBSPOT_PORTAL_ID,
+  owners: {},
+  accountManagers: {},
+  brands: {},
+};
+
+async function hubspotGetJson(token: string, path: string): Promise<any | null> {
+  try {
+    const res = await fetch(`${HUBSPOT_API_BASE}${path}`, {
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPortalId(token: string): Promise<string> {
+  const j = await hubspotGetJson(token, "/account-info/v3/details");
+  const pid = j?.portalId;
+  if (pid != null) return String(pid);
+  return HUBSPOT_PORTAL_ID;
+}
+
+async function fetchOwnersMap(token: string): Promise<Record<string, string>> {
+  const map: Record<string, string> = {};
+  let after: string | undefined;
+  let guard = 0;
+  do {
+    const q = new URLSearchParams({ limit: "100" });
+    if (after) q.set("after", after);
+    const j = await hubspotGetJson(token, `/crm/v3/owners?${q.toString()}`);
+    if (!j?.results) break;
+    for (const o of j.results as any[]) {
+      const id = String(o.id ?? o.ownerId ?? "");
+      if (!id) continue;
+      const name = [o.firstName, o.lastName].filter(Boolean).join(" ").trim() || o.email || id;
+      map[id] = name;
+    }
+    after = j.paging?.next?.after;
+    guard++;
+  } while (after && guard < 50);
+  return map;
+}
+
+/** Read an enumeration property's option value→label map. */
+async function fetchPropertyOptionsMap(token: string, property: string): Promise<Record<string, string>> {
+  const map: Record<string, string> = {};
+  const j = await hubspotGetJson(token, `/crm/v3/properties/contacts/${property}`);
+  const options = j?.options;
+  if (Array.isArray(options)) {
+    for (const opt of options as any[]) {
+      if (opt?.value != null) map[String(opt.value)] = String(opt.label ?? opt.value);
+    }
+  }
+  return map;
+}
+
+/** Gather portal id + owner / account-manager / brand maps. Every piece is
+ *  best-effort — a failure just yields an empty map for that dimension so the
+ *  analysis still runs (falling back to showing the raw id). */
+export async function fetchReferenceData(): Promise<ReferenceData> {
+  const token = getHubSpotToken();
+  const [portalId, owners, accountManagers, brands] = await Promise.all([
+    fetchPortalId(token),
+    fetchOwnersMap(token),
+    fetchPropertyOptionsMap(token, "account_manager"),
+    fetchPropertyOptionsMap(token, "hs_all_assigned_business_unit_ids"),
+  ]);
+  return { portalId, owners, accountManagers, brands };
+}
+
+function resolveOwnerName(id: string | null, ref: ReferenceData): string | null {
+  if (!id) return null;
+  return ref.owners[id] ?? id;
+}
+function resolveAccountManagerName(val: string | null, ref: ReferenceData): string | null {
+  if (!val) return null;
+  return ref.accountManagers[val] ?? val;
+}
+/** This portal's business-unit (brand) names, keyed by HubSpot business-unit
+ *  id. HubSpot doesn't expose these for this sandbox: the Business Units API
+ *  isn't provisioned and the "Brands" property returns no option labels, so we
+ *  map the known ids by hand. Real portals populate the property's option
+ *  labels, which take priority over this fallback (see resolveBrandName). */
+const BRAND_NAME_FALLBACKS: Record<string, string> = {
+  "0": "Gold Medal Pools",
+  "1994367": "Klapprodt Pools",
+};
+/** Resolve a single business-unit (brand) id to a display name. Prefers the
+ *  property's option label (populated in real portals), then this portal's
+ *  known-id fallback map, finally the raw id when HubSpot exposes no name for
+ *  it. Used for both per-contact brands and the filter's brand list so the two
+ *  always agree. */
+function resolveBrandName(id: string, ref: ReferenceData): string {
+  const label = ref.brands[id];
+  if (label && label !== id) return label;
+  return BRAND_NAME_FALLBACKS[id] ?? id;
+}
+function resolveBrandNames(ids: string[], ref: ReferenceData): string[] {
+  return ids.map(id => resolveBrandName(id, ref));
+}
+
 export interface HubSpotContact {
   id: string;
   email: string | null;
@@ -41,6 +163,10 @@ export interface HubSpotContact {
   lifecycleStage: string | null;
   leadStatus: string | null;
   ownerId: string | null;
+  accountManagerId: string | null;
+  additionalPhone1: string | null;
+  additionalPhone2: string | null;
+  businessUnitIds: string[];
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -72,6 +198,13 @@ const CONTACT_PROPERTIES = [
   "lifecyclestage",
   "hs_lead_status",
   "hubspot_owner_id",
+  // Enhancement fields: account manager (enumeration), the two additional
+  // phone slots used when routing conflicting phones during a merge, and the
+  // assigned business unit(s) used for the brand filter.
+  "account_manager",
+  "additional_phone_numbers",
+  "additional_phone_number_2",
+  "hs_all_assigned_business_unit_ids",
   // Surfaces historical merge VIDs on the canonical record. We use this to
   // identify and DROP non-canonical "ghost" contacts before duplicate
   // detection runs — otherwise they re-appear as fake dups even though
@@ -103,9 +236,23 @@ function mapContact(raw: HubSpotContactRaw): HubSpotContact {
     lifecycleStage: strOrNull(p.lifecyclestage),
     leadStatus: strOrNull(p.hs_lead_status),
     ownerId: strOrNull(p.hubspot_owner_id),
+    accountManagerId: strOrNull(p.account_manager),
+    additionalPhone1: strOrNull(p.additional_phone_numbers),
+    additionalPhone2: strOrNull(p.additional_phone_number_2),
+    businessUnitIds: parseBusinessUnitIds(p.hs_all_assigned_business_unit_ids),
     createdAt: raw.createdAt || null,
     updatedAt: raw.updatedAt || null,
   };
+}
+
+/** `hs_all_assigned_business_unit_ids` comes back as a semicolon-separated
+ *  list of business-unit ids. Parse into a clean string array. */
+function parseBusinessUnitIds(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[;,]/)
+    .map(s => s.trim())
+    .filter(Boolean);
 }
 
 /** Parse `hs_calculated_merged_vids` into a clean list of stringified VIDs.
@@ -269,12 +416,27 @@ function editDistanceLE1(a: string, b: string): boolean {
 // ──────────────────────────────────────────────────────────────────────
 // Output shape returned to the UI.
 
+export interface DuplicateMember {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  company: string | null;
+  hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
+}
+
 export interface DuplicateGroup {
   key: string;
   reason: "email" | "phone" | "name" | "similar-email";
   contactIds: string[];
-  sample: { id: string; name: string; email: string | null; phone: string | null; company: string | null }[];
+  /** Full member list (no longer capped) so every duplicate is visible. */
+  sample: DuplicateMember[];
   count: number;
+  /** Union of brand names across all members — used by the brand filter. */
+  brands: string[];
   /** Stable id for the apply endpoint. Derived from primary + sorted ids. */
   actionId: string;
   /** Always a "merge" — primary is the oldest (smallest numeric id). */
@@ -288,10 +450,24 @@ export interface ContactSample {
   phone: string | null;
   company: string | null;
   hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
   detail?: string;
   /** Present for formatting/enrichment matches that have a proposed fix. */
   actionId?: string;
   fix?: ProposedFix;
+}
+
+/** A per-contact reference to an issue in any category, used to surface a
+ *  cross-category index ("this contact also has 2 other issues") and a
+ *  "fix everything for this contact" action. */
+export interface ContactIssueRef {
+  actionId: string;
+  category: "duplicate" | "formatting" | "enrichment";
+  label: string;
+  /** False for manual-only items (enrichment) that can't be auto-applied. */
+  fixable: boolean;
 }
 
 export interface IssueBucket {
@@ -360,6 +536,12 @@ export interface ContactQualityReport {
   /** Maximum contacts the analyzer is willing to consider in a single run. */
   maxContactsConsidered: number;
   hubspotPortalId: string;
+  /** Distinct brands (business units) present across all analyzed contacts,
+   *  for the top-of-page brand filter. */
+  availableBrands: { id: string; name: string }[];
+  /** contactId → its issues across every category (only contacts with more
+   *  than one issue are included, to keep the payload small). */
+  contactIssues: Record<string, ContactIssueRef[]>;
   summary: {
     /** True total across all keys, NOT capped to display limits. */
     duplicateGroups: number;
@@ -395,22 +577,10 @@ function displayName(c: HubSpotContact): string {
   return `Contact ${c.id}`;
 }
 
-function hubspotUrl(contactId: string): string {
-  return `https://app.hubspot.com/contacts/${HUBSPOT_PORTAL_ID}/contact/${contactId}`;
-}
-
-function toSample(c: HubSpotContact, detail?: string, fix?: ProposedFix, scope?: string): ContactSample {
-  return {
-    id: c.id,
-    name: displayName(c),
-    email: c.email,
-    phone: c.phone || c.mobilePhone || null,
-    company: c.company,
-    hubspotUrl: hubspotUrl(c.id),
-    detail,
-    fix,
-    actionId: fix ? actionIdForFix(fix, scope) : undefined,
-  };
+function hubspotUrl(contactId: string, portalId: string): string {
+  // The record route (0-1 = contact object type) is the modern, correct deep
+  // link. The old /contact/ route 404s in current HubSpot.
+  return `https://app.hubspot.com/contacts/${portalId}/record/0-1/${contactId}`;
 }
 
 const SAMPLE_LIMIT = 50;
@@ -512,7 +682,25 @@ function actionIdForFix(fix: ProposedFix, scope?: string): string {
 export function analyzeContacts(
   contacts: HubSpotContact[],
   meta: { wasTruncated: boolean; maxContactsConsidered: number } = { wasTruncated: false, maxContactsConsidered: contacts.length },
+  refData: ReferenceData = EMPTY_REFERENCE_DATA,
 ): ContactQualityReport {
+  const portalId = refData.portalId || HUBSPOT_PORTAL_ID;
+  // Local sample builder — closes over refData so every sample carries the
+  // resolved owner/account-manager/brand names and a correct deep link.
+  const toSample = (c: HubSpotContact, detail?: string, fix?: ProposedFix, scope?: string): ContactSample => ({
+    id: c.id,
+    name: displayName(c),
+    email: c.email,
+    phone: c.phone || c.mobilePhone || null,
+    company: c.company,
+    hubspotUrl: hubspotUrl(c.id, portalId),
+    ownerName: resolveOwnerName(c.ownerId, refData),
+    accountManagerName: resolveAccountManagerName(c.accountManagerId, refData),
+    brands: resolveBrandNames(c.businessUnitIds, refData),
+    detail,
+    fix,
+    actionId: fix ? actionIdForFix(fix, scope) : undefined,
+  });
   // ── Duplicates ─────────────────────────────────────────────────────
   // Sandbox rules (intentionally looser than the production audit):
   //   • by email          — exact normalized email match
@@ -637,18 +825,25 @@ export function analyzeContacts(
         mergeContactIds: secondaries.map(c => c.id),
         description: `Merge ${secondaries.length} duplicate${secondaries.length === 1 ? "" : "s"} into contact ${primary.id} (${displayName(primary)}). Secondaries will be deleted.`,
       };
+      const members: DuplicateMember[] = arr.map((c: HubSpotContact) => ({
+        id: c.id,
+        name: displayName(c),
+        email: c.email,
+        phone: c.phone || c.mobilePhone || null,
+        company: c.company,
+        hubspotUrl: hubspotUrl(c.id, portalId),
+        ownerName: resolveOwnerName(c.ownerId, refData),
+        accountManagerName: resolveAccountManagerName(c.accountManagerId, refData),
+        brands: resolveBrandNames(c.businessUnitIds, refData),
+      }));
+      const groupBrands = Array.from(new Set(members.flatMap(m => m.brands)));
       groups.push({
         key,
         reason,
         contactIds: arr.map((c: HubSpotContact) => c.id),
-        sample: arr.slice(0, 5).map((c: HubSpotContact) => ({
-          id: c.id,
-          name: displayName(c),
-          email: c.email,
-          phone: c.phone || c.mobilePhone || null,
-          company: c.company,
-        })),
+        sample: members,
         count: arr.length,
+        brands: groupBrands,
         actionId: actionIdForFix(fix),
         fix,
       });
@@ -1064,12 +1259,59 @@ export function analyzeContacts(
     },
   ].filter(b => b.count > 0).sort((a, b) => b.count - a.count);
 
+  // ── Distinct brands present across all contacts (for the brand filter) ──
+  const brandNameById = new Map<string, string>();
+  for (const c of contacts) {
+    for (const bid of c.businessUnitIds) {
+      if (!brandNameById.has(bid)) brandNameById.set(bid, resolveBrandName(bid, refData));
+    }
+  }
+  const availableBrands = Array.from(brandNameById, ([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  // ── Cross-category issue index (per contact) ───────────────────────
+  const issuesByContact = new Map<string, ContactIssueRef[]>();
+  const addIssue = (cid: string, ref: ContactIssueRef) => {
+    const arr = issuesByContact.get(cid) || [];
+    arr.push(ref);
+    issuesByContact.set(cid, arr);
+  };
+  for (const g of [...dupByEmail, ...dupByPhone, ...dupByName, ...dupBySimilarEmail]) {
+    for (const id of g.contactIds) {
+      addIssue(id, { actionId: g.actionId, category: "duplicate", label: `Duplicate by ${g.reason}`, fixable: true });
+    }
+  }
+  for (const b of fmtBuckets) {
+    for (const s of b.samples) {
+      if (s.actionId && s.fix) {
+        addIssue(s.id, { actionId: s.actionId, category: "formatting", label: b.label, fixable: s.fix.kind !== "manual" });
+      }
+    }
+  }
+  for (const b of enrBuckets) {
+    for (const s of b.samples) {
+      if (s.actionId && s.fix) {
+        addIssue(s.id, { actionId: s.actionId, category: "enrichment", label: b.label, fixable: s.fix.kind !== "manual" });
+      }
+    }
+  }
+  const contactIssues: Record<string, ContactIssueRef[]> = {};
+  for (const [cid, refs] of Array.from(issuesByContact.entries())) {
+    // Only keep contacts that have more than one issue — those are the ones a
+    // cross-category "fix all" view is useful for. De-dup by actionId first.
+    const seen = new Set<string>();
+    const deduped = refs.filter(r => (seen.has(r.actionId) ? false : (seen.add(r.actionId), true)));
+    if (deduped.length > 1) contactIssues[cid] = deduped;
+  }
+
   return {
     generatedAt: new Date().toISOString(),
     totalContacts: contacts.length,
     wasTruncated: meta.wasTruncated,
     maxContactsConsidered: meta.maxContactsConsidered,
-    hubspotPortalId: HUBSPOT_PORTAL_ID,
+    hubspotPortalId: portalId,
+    availableBrands,
+    contactIssues,
     summary: {
       // True totals from the full (uncapped) group lists.
       duplicateGroups:
@@ -1139,6 +1381,8 @@ export const USEFUL_MERGE_FIELDS: { key: string; label: string; group: string }[
   { key: "email", label: "Email", group: "Identity" },
   { key: "phone", label: "Phone", group: "Identity" },
   { key: "mobilephone", label: "Mobile phone", group: "Identity" },
+  { key: "additional_phone_numbers", label: "Additional phone 1", group: "Identity" },
+  { key: "additional_phone_number_2", label: "Additional phone 2", group: "Identity" },
   { key: "company", label: "Company", group: "Identity" },
   { key: "jobtitle", label: "Job title", group: "Identity" },
   { key: "website", label: "Website", group: "Identity" },
@@ -1750,4 +1994,125 @@ export function deriveIssueTypeFromActionId(actionId: string, fix: ProposedFix):
     return `update:${parts.slice(2).join(":")}`;
   }
   return fix.kind;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Bulk delete — search, junk suggestions, and archive.
+
+export interface BulkContactRow {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  company: string | null;
+  hubspotUrl: string;
+  ownerName: string | null;
+  accountManagerName: string | null;
+  brands: string[];
+}
+
+export function toBulkRow(c: HubSpotContact, ref: ReferenceData): BulkContactRow {
+  return {
+    id: c.id,
+    name: displayName(c),
+    email: c.email,
+    phone: c.phone || c.mobilePhone || null,
+    company: c.company,
+    hubspotUrl: hubspotUrl(c.id, ref.portalId || HUBSPOT_PORTAL_ID),
+    ownerName: resolveOwnerName(c.ownerId, ref),
+    accountManagerName: resolveAccountManagerName(c.accountManagerId, ref),
+    brands: resolveBrandNames(c.businessUnitIds, ref),
+  };
+}
+
+/** Case-insensitive substring search across the human-facing identity fields.
+ *  A leading `#` (as in `#NAME`) is treated as a literal character so search
+ *  phrases like `#NAME` match placeholder contacts directly. */
+export function searchContactsByPhrase(contacts: HubSpotContact[], phrase: string): HubSpotContact[] {
+  const q = phrase.trim().toLowerCase();
+  if (!q) return [];
+  return contacts.filter(c => {
+    const haystack = [
+      c.firstName, c.lastName,
+      [c.firstName, c.lastName].filter(Boolean).join(" "),
+      c.email, c.company, c.phone, c.mobilePhone, c.jobTitle,
+    ].filter(Boolean).join(" ").toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+/** Heuristic "likely junk" groupings the user can review and mass-delete.
+ *  Each group is a distinct signal so the user can trust one and skip another. */
+export function suggestBulkDeleteGroups(
+  contacts: HubSpotContact[],
+): { id: string; label: string; description: string; contactIds: string[] }[] {
+  const placeholderTokens = [
+    "test", "demo", "sample", "asdf", "qwerty", "placeholder", "lorem",
+    "example", "dummy", "fake", "xxx", "zzz", "noname", "n/a", "na",
+  ];
+  const hashName: string[] = [];
+  const placeholder: string[] = [];
+  const noContact: string[] = [];
+  const seenPlaceholder = new Set<string>();
+  for (const c of contacts) {
+    const name = [c.firstName, c.lastName].filter(Boolean).join(" ").trim();
+    const blob = `${name} ${c.email ?? ""} ${c.company ?? ""}`.toLowerCase();
+    // Names/emails that literally contain "#" (e.g. "#NAME", "test#123").
+    if (/#/.test(`${name} ${c.email ?? ""}`)) hashName.push(c.id);
+    // Placeholder / test tokens as standalone words.
+    const words = blob.split(/[^a-z0-9/]+/).filter(Boolean);
+    if (words.some(w => placeholderTokens.includes(w)) && !seenPlaceholder.has(c.id)) {
+      seenPlaceholder.add(c.id);
+      placeholder.push(c.id);
+    }
+    // No email AND no phone AND no name — effectively empty rows.
+    if (!c.email && !c.phone && !c.mobilePhone && !name) noContact.push(c.id);
+  }
+  const out: { id: string; label: string; description: string; contactIds: string[] }[] = [];
+  if (hashName.length) out.push({
+    id: "hash-name", label: "Contains “#” in name or email",
+    description: "Names or emails containing a “#” character are usually import artifacts or placeholders.",
+    contactIds: hashName,
+  });
+  if (placeholder.length) out.push({
+    id: "placeholder", label: "Placeholder / test data",
+    description: "Names, emails, or companies containing tokens like test, demo, sample, asdf, placeholder.",
+    contactIds: placeholder,
+  });
+  if (noContact.length) out.push({
+    id: "empty", label: "No name, email, or phone",
+    description: "Completely empty contacts with no identifying information — safe to remove.",
+    contactIds: noContact,
+  });
+  return out;
+}
+
+/** Archive (delete) contacts in HubSpot via the batch archive endpoint,
+ *  100 at a time. HubSpot returns 204 on success for the whole batch. */
+export async function archiveContactsBatch(
+  ids: string[],
+): Promise<{ archivedIds: string[]; failed: { id: string; message: string }[] }> {
+  const token = getHubSpotToken();
+  const archivedIds: string[] = [];
+  const failed: { id: string; message: string }[] = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const batch = ids.slice(i, i + 100);
+    try {
+      const res = await fetch(`${HUBSPOT_API_BASE}/crm/v3/objects/contacts/batch/archive`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ inputs: batch.map(id => ({ id })) }),
+      });
+      if (res.ok) {
+        archivedIds.push(...batch);
+      } else {
+        const text = await res.text().catch(() => "");
+        for (const id of batch) failed.push({ id, message: `${res.status} ${text.substring(0, 200)}` });
+      }
+    } catch (e) {
+      for (const id of batch) failed.push({ id, message: e instanceof Error ? e.message : "network error" });
+    }
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return { archivedIds, failed };
 }
