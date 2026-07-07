@@ -45,3 +45,30 @@ export const insertHubspotChangeLogSchema = createInsertSchema(hubspotChangeLog)
 
 export type InsertHubspotChangeLog = z.infer<typeof insertHubspotChangeLogSchema>;
 export type HubspotChangeLog = typeof hubspotChangeLog.$inferSelect;
+
+// Persisted "ignore" list. An ignored issue is hidden from the audit report
+// until the user restores it. Keyed by the stable actionId of the issue so it
+// survives cache rebuilds. We also store display metadata (category, label,
+// summary) so the "Ignored Issues" view can render without re-deriving it.
+export const hubspotIgnoredIssues = pgTable("hubspot_ignored_issues", {
+  id: serial("id").primaryKey(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  // Stable action id of the ignored issue (unique so re-ignoring is a no-op).
+  actionId: text("action_id").notNull().unique(),
+  // "duplicate" | "formatting" | "enrichment"
+  category: text("category").notNull(),
+  // Bucket / group label for display.
+  label: text("label").notNull(),
+  // Human-readable summary of what was ignored.
+  summary: text("summary").notNull(),
+  // The contact id most associated with the issue (for display / linking).
+  contactId: text("contact_id"),
+});
+
+export const insertHubspotIgnoredIssueSchema = createInsertSchema(hubspotIgnoredIssues).omit({
+  id: true,
+  createdAt: true,
+});
+
+export type InsertHubspotIgnoredIssue = z.infer<typeof insertHubspotIgnoredIssueSchema>;
+export type HubspotIgnoredIssue = typeof hubspotIgnoredIssues.$inferSelect;
