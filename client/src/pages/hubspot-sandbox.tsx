@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import { Link } from "wouter";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -708,6 +708,12 @@ function MergeCustomizeDialog({
   const [showOnlyConflicts, setShowOnlyConflicts] = useState(true);
   // field key -> contactId of the picked value
   const [picks, setPicks] = useState<Map<string, string>>(new Map());
+  // Phone-conflict routing: contactId whose (losing) phone value should be
+  // preserved -> which additional-phone slot to write it into. Lets the user
+  // keep a conflicting phone number instead of discarding it on merge.
+  const [phoneRouting, setPhoneRouting] = useState<
+    Map<string, "additional_phone_numbers" | "additional_phone_number_2">
+  >(new Map());
   // Selective-merge state: which contacts in the group to actually merge,
   // and which one to keep as the primary. Initialized from server preview
   // (all included, server's oldest-wins primary). Both can be edited per
@@ -765,6 +771,7 @@ function MergeCustomizeDialog({
       next.set(f.key, previewQuery.data.primaryContactId);
     }
     setPicks(next);
+    setPhoneRouting(new Map());
     setIncludedIds(new Set(previewQuery.data.contacts.map(c => c.id)));
     setPrimaryId(previewQuery.data.primaryContactId);
     initializedKey.current = sessionKey;
@@ -864,6 +871,25 @@ function MergeCustomizeDialog({
       if (!pickId || pickId === primaryId || !includedIds.has(pickId)) continue;
       const v = f.values.find(x => x.contactId === pickId);
       if (v) chosen[f.key] = v.value ?? "";
+    }
+    // Phone-conflict routing: preserve losing phone numbers by writing them
+    // into the additional-phone slots the user selected. The winning phone is
+    // whatever is picked for the `phone` field (defaults to primary); routed
+    // contacts must be included and must not be the winner. Each slot holds a
+    // single value, so if the user routes two numbers to the same slot the
+    // last one applied wins.
+    const phoneField = fieldsForIncluded.find(f => f.key === "phone");
+    if (phoneField && phoneRouting.size > 0) {
+      const winnerId = (() => {
+        const pid = picks.get("phone");
+        return pid && includedIds.has(pid) ? pid : primaryId;
+      })();
+      for (const [cid, slot] of Array.from(phoneRouting.entries())) {
+        if (!includedIds.has(cid) || cid === winnerId) continue;
+        const val = (phoneField.values.find(x => x.contactId === cid)?.value ?? "").trim();
+        if (!val) continue;
+        chosen[slot] = val;
+      }
     }
     // Only flag selective merge to the server when the user actually narrowed
     // the group or promoted a different primary — avoids unnecessary override
@@ -1025,9 +1051,18 @@ function MergeCustomizeDialog({
                 ) : (
                   visibleFields.map(f => {
                     const pickedId = picks.get(f.key);
+                    const showPhoneRouting = f.key === "phone" && f.hasConflict;
+                    const phoneWinnerId = pickedId && includedIds.has(pickedId) ? pickedId : primaryId;
+                    const losingPhones = showPhoneRouting
+                      ? (previewQuery.data?.contacts ?? []).filter(c =>
+                          includedIds.has(c.id) &&
+                          c.id !== phoneWinnerId &&
+                          !!(f.values.find(x => x.contactId === c.id)?.value ?? "").trim(),
+                        )
+                      : [];
                     return (
+                      <Fragment key={f.key}>
                       <div
-                        key={f.key}
                         className="grid gap-2 items-start py-2 border-b border-border/30"
                         style={{ gridTemplateColumns: gridCols }}
                         data-testid={`field-row-${f.key}`}
@@ -1094,6 +1129,46 @@ function MergeCustomizeDialog({
                           );
                         })}
                       </div>
+                      {showPhoneRouting && losingPhones.length > 0 && (
+                        <div
+                          className="ml-2 mb-2 rounded border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1.5"
+                          data-testid="panel-phone-routing"
+                        >
+                          <p className="text-[11px] text-muted-foreground">
+                            Keep the other phone number(s) instead of discarding them — route each into an additional-phone field on the merged contact:
+                          </p>
+                          {losingPhones.map(c => {
+                            const val = (f.values.find(x => x.contactId === c.id)?.value ?? "").trim();
+                            const current = phoneRouting.get(c.id) ?? "discard";
+                            return (
+                              <div key={c.id} className="flex items-center gap-2 text-xs">
+                                <span className="font-mono break-all flex-1" data-testid={`text-losing-phone-${c.id}`}>{val}</span>
+                                <Select
+                                  value={current}
+                                  onValueChange={(next) =>
+                                    setPhoneRouting(prev => {
+                                      const n = new Map(prev);
+                                      if (next === "discard") n.delete(c.id);
+                                      else n.set(c.id, next as "additional_phone_numbers" | "additional_phone_number_2");
+                                      return n;
+                                    })
+                                  }
+                                >
+                                  <SelectTrigger className="h-7 w-[190px] text-xs" data-testid={`select-phone-routing-${c.id}`}>
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="discard">Discard</SelectItem>
+                                    <SelectItem value="additional_phone_numbers">→ Additional phone 1</SelectItem>
+                                    <SelectItem value="additional_phone_number_2">→ Additional phone 2</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      </Fragment>
                     );
                   })
                 )}
@@ -1717,17 +1792,24 @@ export default function HubSpotSandbox() {
   });
 
   // Suggestions arrive grouped by heuristic; flatten to a single de-duped list
-  // for the flat select-all/delete UI (a contact can appear in >1 group).
+  // for the flat select-all/delete UI (a contact can appear in >1 group). The
+  // brand filter applies here too so the Bulk Delete tab is brand-scoped like
+  // every other category.
   const bulkRows: BulkContactRow[] = useMemo(() => {
-    if (bulkDebounced.length >= 2) return bulkSearchData?.matches ?? [];
-    const groups = bulkSuggestData?.groups ?? [];
-    const seen = new Set<string>();
-    const rows: BulkContactRow[] = [];
-    for (const g of groups) for (const c of g.contacts) {
-      if (!seen.has(c.id)) { seen.add(c.id); rows.push(c); }
+    let rows: BulkContactRow[];
+    if (bulkDebounced.length >= 2) {
+      rows = bulkSearchData?.matches ?? [];
+    } else {
+      const groups = bulkSuggestData?.groups ?? [];
+      const seen = new Set<string>();
+      rows = [];
+      for (const g of groups) for (const c of g.contacts) {
+        if (!seen.has(c.id)) { seen.add(c.id); rows.push(c); }
+      }
     }
-    return rows;
-  }, [bulkDebounced, bulkSearchData, bulkSuggestData]);
+    if (brandFilter === "all") return rows;
+    return rows.filter(r => (r.brands ?? []).includes(brandFilter));
+  }, [bulkDebounced, bulkSearchData, bulkSuggestData, brandFilter]);
 
   const bulkDeleteMutation = useMutation({
     mutationFn: async (contactIds: string[]) => {
